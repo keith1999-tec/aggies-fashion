@@ -4,9 +4,6 @@ use axum_login::{
 use bcrypt::verify;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, FromRow};
-use std::sync::Arc;
-use jsonwebtoken::{encode, decode, Header, EncodingKey, DecodingKey, Validation};
-use chrono::{Utc, Duration};
 use validator::Validate;
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -27,7 +24,6 @@ impl User {
 #[derive(Debug, Clone)]
 pub struct AuthBackend {
     pub db_pool: PgPool,
-    pub jwt_secret: Arc<String>,
 }
 
 #[derive(Debug, Deserialize, Validate)]
@@ -38,24 +34,9 @@ pub struct Credentials {
     pub password: String
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Claims {
-    pub(crate) sub: String, // User ID (UUID)
-    exp: i64 //Expiration timestamp
-}
-
-impl Claims {
-    pub fn user_id(&self) -> &str {
-        &self.sub
-    }
-}
-
 impl AuthBackend {
-    pub fn new (db_pool: PgPool, jwt_secret: String) -> Self {
-        Self {
-            db_pool,
-            jwt_secret: Arc::new(jwt_secret),
-        }
+    pub fn new(db_pool: PgPool) -> Self {
+        Self { db_pool }
     }
 }
 
@@ -110,26 +91,4 @@ impl AuthUser for User {
         self.password_hash.as_bytes()
     }
 
-}
-
-impl AuthBackend {
-    pub fn generate_jwt(&self, user: &User) -> Result<String, jsonwebtoken::errors::Error> {
-        let claims = Claims {
-            sub: user.id.to_string(),
-            exp: (Utc::now() + Duration::hours(24)).timestamp(),
-        };
-        encode(
-            &Header::default(),
-            &claims,
-            &EncodingKey::from_secret(self.jwt_secret.as_bytes()),
-        )
-    }
-    pub fn validate_jwt(&self, token: &str) -> Result<Claims, jsonwebtoken::errors::Error> {
-        let token_data = decode::<Claims> (
-            token,
-            &DecodingKey::from_secret(self.jwt_secret.as_bytes()),
-            &Validation::default(),
-        )?;
-        Ok(token_data.claims)
-    }
 }
