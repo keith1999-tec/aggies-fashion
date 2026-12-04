@@ -1,0 +1,19 @@
+# Local development database. Start it with: docker compose up -d
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: aggie
+      POSTGRES_PASSWORD: aggie
+      POSTGRES_DB: kaftan_store
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aggie -d kaftan_store"]
+      interval: 5s
+      retries: 10
+
+volumes:
+  pgdata:

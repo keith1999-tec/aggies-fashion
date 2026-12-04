@@ -14,16 +14,6 @@ pub fn validate_positive_price(price: &Decimal) -> Result<(), ValidationError> {
     Ok(())
 }
 
-// Custom validator to ensure user_id is not empty
-pub fn validate_user_id(user_id: &str) -> Result<(), ValidationError> {
-    if user_id.trim().is_empty() {
-        let mut err = ValidationError::new("user_id");
-        err.message = Some("User ID cannot be empty".into());
-        return Err(err);
-    }
-    Ok(())
-}
-
 // Custom validator to ensure role is either "admin" or "user"
 pub fn validate_role(role: &String) -> Result<(), ValidationError> {
     if role != "admin" && role != "user" {
@@ -35,11 +25,11 @@ pub fn validate_role(role: &String) -> Result<(), ValidationError> {
     Ok(())
 }
 
-// Custom validator to ensure stock is positive
-pub fn validate_positive_stock(stock: &Decimal) -> Result<(), ValidationError> {
-    if *stock <= Decimal::ZERO {
+// Custom validator to ensure stock is a whole, non-negative number
+pub fn validate_stock(stock: &Decimal) -> Result<(), ValidationError> {
+    if *stock < Decimal::ZERO || !stock.fract().is_zero() {
         let mut err = ValidationError::new("in_stock");
-        err.message = Some("Stock must be a positive value".into());
+        err.message = Some("Stock must be a whole number of zero or more".into());
         return Err(err);
         
     }
@@ -69,7 +59,7 @@ pub struct Product {
     pub created_at: Option<NaiveDateTime>,
 }
 
-#[derive(Debug, Deserialize, Serialize, Validate)]
+#[derive(Debug, Validate)]
 pub struct NewProduct {
     #[validate(length(min = 1, max = 255))]
     pub name: String,
@@ -77,11 +67,12 @@ pub struct NewProduct {
     pub description: Option<String>,
     #[validate(custom (function="validate_positive_price"))]
     pub price: Decimal,
-    #[validate(url)]
     pub image_url: Option<String>,
+    #[validate(length(max = 50))]
     pub size: Option<String>,
+    #[validate(length(max = 50))]
     pub color: Option<String>,
-    #[validate(custom (function="validate_positive_stock"))]
+    #[validate(custom (function="validate_stock"))]
     pub in_stock: Option<Decimal>,
 }
 
@@ -89,17 +80,27 @@ pub struct NewProduct {
 pub struct CartItem {
     pub id: i32,
     pub cart_id: i32,
-    pub product_id: i32,
+    pub product_id: Uuid,
     pub quantity: i32,
 }
 
+/// A cart line joined with the product it refers to, for display.
+#[derive(Serialize, sqlx::FromRow)]
+pub struct CartItemView {
+    pub id: i32,
+    pub product_id: Uuid,
+    pub quantity: i32,
+    pub name: String,
+    pub price: Decimal,
+    pub image_url: Option<String>,
+    pub in_stock: Decimal,
+}
+
+/// The cart owner is always the logged-in user, never a value from the request.
 #[derive(Deserialize, Serialize, Validate)]
 pub struct AddToCart {
-    #[validate(custom(function = "validate_user_id"))]
-    pub user_id: String,
-    #[validate(range(min = 1))]
-    pub product_id: i32,
-    #[validate(range(min = 1))]
+    pub product_id: Uuid,
+    #[validate(range(min = 1, max = 100, message = "Quantity must be between 1 and 100"))]
     pub quantity: i32,
 }
 
@@ -111,24 +112,4 @@ pub struct Order {
     pub status: String,
     pub created_at: Option<NaiveDateTime>,
     pub updated_at: Option<NaiveDateTime>,
-}
-
-#[derive(Debug, Deserialize, Serialize, sqlx::FromRow)]
-pub struct User {
-    pub id: Uuid,
-    pub email: String,
-    pub password_hash: String,
-    pub role: String, // e.g., "user", "admin"
-    pub created_at: Option<NaiveDateTime>,
-    pub updated_at: Option<NaiveDateTime>
-}
-
-#[derive(Debug, Deserialize, Validate)]
-pub struct Credentials {
-    #[validate(email)]
-    pub email: String,
-    #[validate(length(min = 8))]
-    pub password: String,
-    #[validate(custom (function= "validate_role"))]
-    pub role: Option<String>, // e.g., "user", "admin"
 }

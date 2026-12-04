@@ -1,21 +1,40 @@
-import { Link } from "react-router-dom";
+import { Link, NavLink, useNavigate } from "react-router-dom";
+import { useAuth } from "../contexts/auth";
+
+const linkClass = ({ isActive }) => `hover:text-gray-600 ${isActive ? "font-semibold underline" : ""}`;
 
 export default function Navbar() {
+    const { userId, role, loading, logout } = useAuth();
+    const navigate = useNavigate();
+
+    const handleLogout = async () => {
+        await logout();
+        navigate("/");
+    };
+
     return (
         <nav className="bg-white shadow-md w-full">
-            <div className="flex justify-between items-center px-6 py-4 max-w-screen-xl mx-auto">
-                 <h1 className="text-2xl font-bold">Kaftan Elegance</h1>
-                <div className="space-x-6">
-                    <Link to = "/" className="hover:text-gray-600">Home</Link>
-                    <Link to = "/catalog" className="hover:text-gray-600">Catalog</Link>
-                    <Link to = "/cart" className="hover:text-gray-600">Cart</Link>
-                    <Link to = "/checkout" className="hover:text-gray-600">Checkout</Link>
-                    <Link to = "/admin" className="hover:text-gray-600">AdminPage</Link>
-                    <Link to = "/login" className="hover:text-gray-600">Login</Link>
-                    <Link to = "/register" className="hover:text-gray-600">Register</Link>
-                 </div>
+            <div className="flex flex-wrap gap-4 justify-between items-center px-6 py-4 max-w-screen-xl mx-auto">
+                <Link to="/" className="text-2xl font-bold">Kaftan Elegance</Link>
+                <div className="flex flex-wrap items-center gap-6">
+                    <NavLink to="/catalog" className={linkClass}>Catalog</NavLink>
+                    {!loading && userId && (
+                        <>
+                            <NavLink to="/cart" className={linkClass}>Cart</NavLink>
+                            {role === "admin" && <NavLink to="/admin" className={linkClass}>Admin</NavLink>}
+                            <button type="button" onClick={handleLogout} className="hover:text-gray-600">
+                                Log out
+                            </button>
+                        </>
+                    )}
+                    {!loading && !userId && (
+                        <>
+                            <NavLink to="/login" className={linkClass}>Login</NavLink>
+                            <NavLink to="/register" className={linkClass}>Register</NavLink>
+                        </>
+                    )}
+                </div>
             </div>
-           
         </nav>
     );
 }
