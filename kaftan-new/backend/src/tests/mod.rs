@@ -330,3 +330,62 @@ async fn server_errors_do_not_leak_internals(pool: PgPool) {
     let message = reply.body["error"].as_str().unwrap();
     assert!(!message.contains("Pool") && !message.contains("Database"), "{message}");
 }
+
+async fn session_rows(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM tower_sessions.session")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test]
+async fn login_survives_a_server_restart(pool: PgPool) {
+    let cookie = {
+        let first_server = TestApp::new(pool.clone());
+        first_server.login_as("shopper@example.com", "user").await
+    };
+    assert_eq!(session_rows(&pool).await, 1, "the session should be stored in the database");
+
+    // A brand-new app (as after a restart, or a second server process) still knows the user.
+    let second_server = TestApp::new(pool.clone());
+    let reply = second_server.request(Method::GET, "/verify-session", Some(&cookie), None).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body["role"], "user");
+    let cart = second_server.request(Method::GET, "/cart", Some(&cookie), None).await;
+    assert_eq!(cart.status, StatusCode::OK);
+}
+
+#[sqlx::test]
+async fn logout_deletes_the_session(pool: PgPool) {
+    let app = TestApp::new(pool.clone());
+    let cookie = app.login_as("shopper@example.com", "user").await;
+    assert_eq!(session_rows(&pool).await, 1);
+
+    let logout = app.request(Method::POST, "/logout", Some(&cookie), None).await;
+    assert_eq!(logout.status, StatusCode::OK);
+    assert_eq!(session_rows(&pool).await, 0);
+
+    // The old cookie no longer works.
+    let reply = app.request(Method::GET, "/verify-session", Some(&cookie), None).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test]
+async fn session_cookie_lasts_beyond_the_browser_session(pool: PgPool) {
+    let app = TestApp::new(pool);
+    app.register("shopper@example.com", "user").await;
+    let req = Request::post("/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "email": "shopper@example.com", "password": "password123" }).to_string()))
+        .unwrap();
+    let res = app.app.clone().oneshot(req).await.unwrap();
+    let session_cookie = res
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .find(|c| c.starts_with("id="))
+        .expect("session cookie");
+    assert!(session_cookie.contains("Max-Age=604800"), "{session_cookie}"); // 7 days
+    assert!(session_cookie.contains("HttpOnly"), "{session_cookie}");
+}

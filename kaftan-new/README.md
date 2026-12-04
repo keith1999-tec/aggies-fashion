@@ -58,10 +58,14 @@ Frontend: `npm run lint` and `npm run build`.
 
 The cart and checkout always act on the logged-in user's own cart (from the session cookie).
 
+## Logins
+
+Logins are kept in the database (`tower_sessions.session` table), so they survive server
+restarts and work with more than one server process. A login lasts 7 days from the user's last
+visit; logging out deletes it straight away. Expired logins are cleaned up hourly.
+
 ## Before going to production
 
-- Sessions are kept in memory (`MemoryStore`): everyone is logged out when the server restarts,
-  and it won't work with more than one server process. Use a persistent session store.
 - Serve over HTTPS and set `COOKIE_SECURE=true`; set `FRONTEND_ORIGIN` and `BIND_ADDR`.
 - Store uploaded images somewhere durable (e.g. object storage) rather than the local `uploads/` folder.
 - There's no payment step yet: checkout creates a `pending` order and reserves stock.
