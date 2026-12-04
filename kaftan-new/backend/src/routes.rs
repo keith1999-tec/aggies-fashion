@@ -11,7 +11,9 @@ use axum_login::{AuthSession, login_required};
 use bcrypt::hash;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use tower_sessions::{MemoryStore, SessionManagerLayer};
+use sqlx::PgPool;
+use tower_sessions::{Expiry, SessionManagerLayer, cookie::time::Duration};
+use tower_sessions_sqlx_store::PostgresStore;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 use validator::{Validate, ValidationErrors};
@@ -88,13 +90,17 @@ const ADD_ORDER_ITEM_QUERY: &str = r#"
 const DEDUCT_STOCK_QUERY: &str = "UPDATE products SET in_stock = in_stock - $1 WHERE id = $2";
 const CLEAR_CART_QUERY: &str =
     "DELETE FROM cart_items WHERE cart_id IN (SELECT id FROM carts WHERE user_id = $1)";
+/// How long a login lasts without any activity before the user must log in again.
+const SESSION_IDLE_DAYS: i64 = 7;
 /// Arbitrary constant used to serialise "is this the first admin?" checks.
 const ADMIN_BOOTSTRAP_LOCK: i64 = 0x6b61_6674_616e;
 
-pub fn create_routes(auth_backend: AuthBackend, cookie_secure: bool) -> Router<AppState> {
-    // NOTE: MemoryStore loses every session when the server restarts and does not work with
-    // more than one server process. Swap in a persistent store before going to production.
-    let session_layer = SessionManagerLayer::new(MemoryStore::default()).with_secure(cookie_secure);
+pub fn create_routes(pool: PgPool, auth_backend: AuthBackend, cookie_secure: bool) -> Router<AppState> {
+    // Sessions live in Postgres (table tower_sessions.session, created by the migrations), so
+    // logins survive server restarts and work across several server processes.
+    let session_layer = SessionManagerLayer::new(PostgresStore::new(pool))
+        .with_secure(cookie_secure)
+        .with_expiry(Expiry::OnInactivity(Duration::days(SESSION_IDLE_DAYS)));
 
     // Anyone may call these.
     let public = Router::new()

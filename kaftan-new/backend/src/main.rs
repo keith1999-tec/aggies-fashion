@@ -4,6 +4,8 @@ use axum::{Router, http::HeaderValue, routing::get};
 use sqlx::PgPool;
 use tokio::net::TcpListener;
 use tower_http::{cors::CorsLayer, services::ServeDir};
+use tower_sessions::session_store::ExpiredDeletion;
+use tower_sessions_sqlx_store::PostgresStore;
 
 use crate::auth::AuthBackend;
 
@@ -71,14 +73,14 @@ pub fn build_app(pool: PgPool, config: &Config) -> Router {
 
     let auth_backend = AuthBackend::new(pool.clone(), config.jwt_secret.clone());
     let state = AppState {
-        db_pool: pool,
+        db_pool: pool.clone(),
         auth_backend: auth_backend.clone(),
         upload_dir: config.upload_dir.clone(),
     };
 
     Router::new()
         .route("/", get(|| async { "Welcome to the Kaftan Store API!" }))
-        .merge(routes::create_routes(auth_backend, config.cookie_secure))
+        .merge(routes::create_routes(pool, auth_backend, config.cookie_secure))
         .nest_service("/uploads", ServeDir::new(&config.upload_dir))
         .with_state(state)
         .layer(cors)
@@ -98,6 +100,15 @@ async fn main() {
         .run(&pool)
         .await
         .expect("Failed to run migrations");
+
+    // Remove expired login sessions from the database once an hour.
+    let session_cleanup = PostgresStore::new(pool.clone())
+        .continuously_delete_expired(tokio::time::Duration::from_secs(60 * 60));
+    tokio::spawn(async move {
+        if let Err(e) = session_cleanup.await {
+            tracing::error!("Expired session cleanup stopped: {e:?}");
+        }
+    });
 
     let app = build_app(pool, &config);
 
