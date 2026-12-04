@@ -14,7 +14,10 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
 
-use crate::{Config, build_app};
+use crate::{
+    Config, build_app, build_app_with_images,
+    storage::{ImageStore, StorageConfig},
+};
 
 struct TestApp {
     app: Router,
@@ -28,14 +31,26 @@ struct Reply {
 }
 
 impl TestApp {
-    fn new(pool: PgPool) -> Self {
+    fn config() -> Config {
         let upload_dir = std::env::temp_dir().join(format!("kaftan-test-uploads-{}", uuid::Uuid::new_v4()));
-        let config = Config {
+        Config {
             frontend_origin: "http://localhost:5173".to_string(),
-            upload_dir: upload_dir.clone(),
+            storage: StorageConfig::Local { dir: upload_dir.clone() },
+            upload_dir,
             cookie_secure: false,
-        };
-        Self { app: build_app(pool, &config), upload_dir }
+        }
+    }
+
+    /// Images stored on local disk (the default backend).
+    fn new(pool: PgPool) -> Self {
+        let config = Self::config();
+        Self { app: build_app(pool, &config), upload_dir: config.upload_dir }
+    }
+
+    /// Images stored in the given store instead, e.g. an in-memory stand-in for a cloud bucket.
+    fn with_images(pool: PgPool, images: ImageStore) -> Self {
+        let config = Self::config();
+        Self { app: build_app_with_images(pool, &config, images), upload_dir: config.upload_dir }
     }
 
     async fn send(&self, req: Request<Body>) -> (Reply, Vec<String>) {
@@ -408,4 +423,52 @@ async fn login_uses_only_the_session_cookie(pool: PgPool) {
         .request(Method::POST, "/verify-token", None, Some(json!({ "token": "anything" })))
         .await;
     assert_eq!(gone.status, StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test]
+async fn deleting_a_product_deletes_its_local_image(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let admin = app.login_as("admin@example.com", "admin").await;
+    let product = app.add_product_multipart(&admin, "photo.png").await;
+    let image_url = product.body["image_url"].as_str().unwrap();
+    let file = app.upload_dir.join(image_url.strip_prefix("/uploads/").unwrap());
+    assert!(file.exists(), "{}", file.display());
+
+    let id = product.body["id"].as_str().unwrap();
+    let deleted = app.request(Method::DELETE, &format!("/admin/products/{id}"), Some(&admin), None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert!(!file.exists(), "image file should be removed with its product");
+}
+
+#[sqlx::test]
+async fn cloud_storage_uploads_get_public_urls_and_headers(pool: PgPool) {
+    use object_store::{Attribute, ObjectStoreExt, memory::InMemory, path::Path};
+
+    let images = ImageStore::new(std::sync::Arc::new(InMemory::new()), "https://cdn.example.com/", true);
+    let app = TestApp::with_images(pool, images.clone());
+    let admin = app.login_as("admin@example.com", "admin").await;
+
+    let product = app.add_product_multipart(&admin, "../photo.PNG").await;
+    assert_eq!(product.status, StatusCode::CREATED, "{}", product.body);
+    let image_url = product.body["image_url"].as_str().unwrap();
+    let key = image_url
+        .strip_prefix("https://cdn.example.com/products/")
+        .unwrap_or_else(|| panic!("unexpected image URL {image_url}"));
+    assert!(key.ends_with(".png") && !key.contains(".."), "{key}");
+
+    // The bucket holds the uploaded bytes, with headers so browsers and CDNs treat it right.
+    let path = Path::from(format!("products/{key}"));
+    let stored = images.inner().get(&path).await.expect("image should be in the bucket");
+    assert_eq!(stored.attributes.get(&Attribute::ContentType).map(|v| v.as_ref()), Some("image/png"));
+    assert_eq!(
+        stored.attributes.get(&Attribute::CacheControl).map(|v| v.as_ref()),
+        Some("public, max-age=31536000, immutable")
+    );
+    assert_eq!(stored.bytes().await.unwrap().as_ref(), b"\x89PNG fake image bytes");
+
+    // Deleting the product removes the image from the bucket too.
+    let id = product.body["id"].as_str().unwrap();
+    let deleted = app.request(Method::DELETE, &format!("/admin/products/{id}"), Some(&admin), None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert!(images.inner().head(&path).await.is_err(), "image should be deleted from the bucket");
 }

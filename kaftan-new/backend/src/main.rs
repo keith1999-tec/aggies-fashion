@@ -7,38 +7,48 @@ use tower_http::{cors::CorsLayer, services::ServeDir};
 use tower_sessions::session_store::ExpiredDeletion;
 use tower_sessions_sqlx_store::PostgresStore;
 
-use crate::auth::AuthBackend;
+use crate::{
+    auth::AuthBackend,
+    storage::{ImageStore, StorageConfig},
+};
 
 mod auth;
 mod db;
 mod models;
 mod routes;
+mod storage;
 #[cfg(test)]
 mod tests;
 
 #[derive(Clone)]
 pub struct AppState {
     pub db_pool: PgPool,
-    pub upload_dir: PathBuf,
+    pub images: ImageStore,
 }
 
 /// Runtime settings, read from the environment (see `.env.example`).
 #[derive(Clone)]
 pub struct Config {
     pub frontend_origin: String,
+    /// Local folder served at /uploads: where images live with the local storage backend,
+    /// and where images uploaded before switching to cloud storage stay reachable.
     pub upload_dir: PathBuf,
+    /// Where newly uploaded product images are stored.
+    pub storage: StorageConfig,
     /// Mark the session cookie `Secure` (set to true when served over HTTPS).
     pub cookie_secure: bool,
 }
 
 impl Config {
     fn from_env() -> Self {
+        let upload_dir: PathBuf = std::env::var("UPLOAD_DIR")
+            .unwrap_or_else(|_| "./uploads".to_string())
+            .into();
         Self {
             frontend_origin: std::env::var("FRONTEND_ORIGIN")
                 .unwrap_or_else(|_| "http://localhost:5173".to_string()),
-            upload_dir: std::env::var("UPLOAD_DIR")
-                .unwrap_or_else(|_| "./uploads".to_string())
-                .into(),
+            storage: StorageConfig::from_env(upload_dir.clone()),
+            upload_dir,
             cookie_secure: std::env::var("COOKIE_SECURE")
                 .map(|v| v == "true" || v == "1")
                 .unwrap_or(false),
@@ -47,6 +57,11 @@ impl Config {
 }
 
 pub fn build_app(pool: PgPool, config: &Config) -> Router {
+    let images = ImageStore::from_config(&config.storage).unwrap_or_else(|e| panic!("{e}"));
+    build_app_with_images(pool, config, images)
+}
+
+pub fn build_app_with_images(pool: PgPool, config: &Config, images: ImageStore) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(
             config
@@ -71,7 +86,7 @@ pub fn build_app(pool: PgPool, config: &Config) -> Router {
     let auth_backend = AuthBackend::new(pool.clone());
     let state = AppState {
         db_pool: pool.clone(),
-        upload_dir: config.upload_dir.clone(),
+        images,
     };
 
     Router::new()
