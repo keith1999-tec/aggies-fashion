@@ -48,6 +48,9 @@ DATABASE_URL=postgres://aggie:aggie@localhost:5432/kaftan_store cargo test
 
 Frontend: `npm run lint` and `npm run build`.
 
+GitHub Actions runs all of these on every pull request and every push to `main`
+(`.github/workflows/ci.yml`).
+
 ## API overview
 
 | Who | Endpoints |
