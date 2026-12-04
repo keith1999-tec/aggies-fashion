@@ -1,84 +1,116 @@
-use axum::{Router, routing::get};
-use sqlx::{postgres::PgPoolOptions, PgPool};
-use std::env;
-use tracing_subscriber;
-use std::net::SocketAddr;
-use tokio::net::TcpListener;
-use crate::{auth::AuthBackend, db::connect_db};
-use tower_http::cors::{CorsLayer, Any};
+use std::{net::SocketAddr, path::PathBuf};
 
+use axum::{Router, http::HeaderValue, routing::get};
+use sqlx::PgPool;
+use tokio::net::TcpListener;
+use tower_http::{cors::CorsLayer, services::ServeDir};
+
+use crate::auth::AuthBackend;
+
+mod auth;
 mod db;
 mod models;
 mod routes;
-mod auth;
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone)]
-struct AppState {
-    db_pool: PgPool,
-    auth_backend: AuthBackend,
+pub struct AppState {
+    pub db_pool: PgPool,
+    pub auth_backend: AuthBackend,
+    pub upload_dir: PathBuf,
 }
 
+/// Runtime settings, read from the environment (see `.env.example`).
+#[derive(Clone)]
+pub struct Config {
+    pub jwt_secret: String,
+    pub frontend_origin: String,
+    pub upload_dir: PathBuf,
+    /// Mark the session cookie `Secure` (set to true when served over HTTPS).
+    pub cookie_secure: bool,
+}
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), sqlx::Error>{
+impl Config {
+    fn from_env() -> Self {
+        Self {
+            jwt_secret: std::env::var("JWT_SECRET").expect("JWT_SECRET must be set"),
+            frontend_origin: std::env::var("FRONTEND_ORIGIN")
+                .unwrap_or_else(|_| "http://localhost:5173".to_string()),
+            upload_dir: std::env::var("UPLOAD_DIR")
+                .unwrap_or_else(|_| "./uploads".to_string())
+                .into(),
+            cookie_secure: std::env::var("COOKIE_SECURE")
+                .map(|v| v == "true" || v == "1")
+                .unwrap_or(false),
+        }
+    }
+}
+
+pub fn build_app(pool: PgPool, config: &Config) -> Router {
     let cors = CorsLayer::new()
-        .allow_origin("http://localhost:5173".parse::<axum::http::HeaderValue>().unwrap())
-        .allow_methods(vec![
+        .allow_origin(
+            config
+                .frontend_origin
+                .parse::<HeaderValue>()
+                .expect("FRONTEND_ORIGIN must be a valid origin"),
+        )
+        .allow_methods([
             axum::http::Method::GET,
             axum::http::Method::POST,
             axum::http::Method::PUT,
             axum::http::Method::DELETE,
             axum::http::Method::OPTIONS,
         ])
-        .allow_headers(vec![
-            axum::http::HeaderName::from_static("content-type"),
-            axum::http::HeaderName::from_static("accept"),
-            axum::http::HeaderName::from_static("authorization"),
+        .allow_headers([
+            axum::http::header::CONTENT_TYPE,
+            axum::http::header::ACCEPT,
+            axum::http::header::AUTHORIZATION,
         ])
         .allow_credentials(true);
-    // Initialize tracing
+
+    let auth_backend = AuthBackend::new(pool.clone(), config.jwt_secret.clone());
+    let state = AppState {
+        db_pool: pool,
+        auth_backend: auth_backend.clone(),
+        upload_dir: config.upload_dir.clone(),
+    };
+
+    Router::new()
+        .route("/", get(|| async { "Welcome to the Kaftan Store API!" }))
+        .merge(routes::create_routes(auth_backend, config.cookie_secure))
+        .nest_service("/uploads", ServeDir::new(&config.upload_dir))
+        .with_state(state)
+        .layer(cors)
+}
+
+#[tokio::main]
+async fn main() {
+    dotenvy::dotenv().ok();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
-    
-    // Run migrations
-    dotenv::dotenv().ok();
-    let database_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-    let jwt_secret = env::var("JWT_SECRET").expect("JWT_SECRET must be set");
-    let pool = PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&database_url)
-        .await
-        .expect("Failed to connect to database");
-    
+
+    let config = Config::from_env();
+    let pool = db::connect_db().await;
+
     sqlx::migrate!("./migrations")
         .run(&pool)
         .await
         .expect("Failed to run migrations");
 
-    let auth_backend = AuthBackend::new(pool.clone(), jwt_secret);
-    let state = AppState {
-        db_pool: pool.clone(),
-        auth_backend: auth_backend.clone(),
-    };
-    let app = Router::new()
-        .route(
-            "/",
-            get(|| async { "Welcome to the Kaftan Store API!  🚀" }),
-        )
-        .merge(routes::create_routes(state.clone(), auth_backend))
-        .with_state(state)
-        .layer(cors);
+    let app = build_app(pool, &config);
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], 8000));
-    println!("Backend running at http://{}", addr);
-
+    let addr: SocketAddr = std::env::var("BIND_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:8000".to_string())
+        .parse()
+        .expect("BIND_ADDR must look like 127.0.0.1:8000");
     let listener = TcpListener::bind(addr)
         .await
         .expect("Failed to bind to address");
+    println!("Backend running at http://{}", addr);
 
     axum::serve(listener, app)
         .await
         .expect("Failed to start server");
-    Ok(())
 }

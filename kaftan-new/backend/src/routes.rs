@@ -1,21 +1,32 @@
-use std::{fs, usize};
-
-use crate::{auth::{AuthBackend, Credentials, User}, models::{AddToCart, CartItem, NewProduct, Order, Product, Registration}, AppState};
 use axum::{
-    body::Bytes, extract::{Path, Query, Request, State}, http::StatusCode, middleware::{from_fn, Next}, response::IntoResponse, routing::{delete, get, post}, Json, Router
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    http::{StatusCode, header},
+    middleware::{Next, from_fn},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
 };
 use axum_extra::extract::Multipart;
 use axum_login::{AuthSession, login_required};
 use bcrypt::hash;
-
-use reqwest::header;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use tower_sessions::{SessionManagerLayer, MemoryStore};
-use tracing::{debug, error, field, info, warn};
+use tower_sessions::{MemoryStore, SessionManagerLayer};
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
-use validator::Validate;
-// Error response structure
+use validator::{Validate, ValidationErrors};
+
+use crate::{
+    AppState,
+    auth::{AuthBackend, Credentials, User},
+    models::{AddToCart, CartItem, CartItemView, NewProduct, Order, Product, Registration},
+};
+
+/// Largest accepted product image upload.
+const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
+/// Image types accepted for product uploads (by file extension).
+const ALLOWED_IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
+
 #[derive(Serialize)]
 struct ErrorResponse {
     error: String,
@@ -27,20 +38,16 @@ pub struct PaginationParams {
     offset: Option<i64>,
 }
 
-
-// Constants for SQL
-const GET_PRODUCTS_QUERY: &str = "SELECT id, name, description, price, image_url, size, color, in_stock, created_at FROM products LIMIT $1 OFFSET $2"; // Add pagination later
-const GET_PRODUCT_BY_ID_QUERY: &str = "SELECT * FROM products WHERE id = $1";
-const ADD_PRODUCT_QUERY: &str = r#"
-    INSERT INTO products (id, name, description, price, image_url, size, color, in_stock, created_at)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
-    RETURNING id, name, description, price, image_url, size, color, in_stock, created_at
-"#;
-const DELETE_PRODUCT:&str = r#"DELETE FROM products WHERE id = $1"#;
+// ---- SQL ----
+const PRODUCT_COLUMNS: &str =
+    "id, name, description, price, image_url, size, color, in_stock, created_at";
 const GET_CART_QUERY: &str = r#"
-    SELECT ci.* FROM cart_items ci
+    SELECT ci.id, ci.product_id, ci.quantity, p.name, p.price, p.image_url, p.in_stock
+    FROM cart_items ci
     JOIN carts c ON ci.cart_id = c.id
+    JOIN products p ON ci.product_id = p.id
     WHERE c.user_id = $1
+    ORDER BY ci.id
 "#;
 const CREATE_OR_GET_CART_QUERY: &str = r#"
     INSERT INTO carts (user_id)
@@ -48,21 +55,26 @@ const CREATE_OR_GET_CART_QUERY: &str = r#"
     ON CONFLICT (user_id) DO UPDATE SET user_id = EXCLUDED.user_id
     RETURNING id
 "#;
-const GET_CART_ID_QUERY: &str = "SELECT id FROM carts WHERE user_id = $1";
 const ADD_CART_ITEM_QUERY: &str = r#"
     INSERT INTO cart_items (cart_id, product_id, quantity)
     VALUES ($1, $2, $3)
     ON CONFLICT (cart_id, product_id) DO UPDATE
     SET quantity = cart_items.quantity + EXCLUDED.quantity
-    RETURNING *
+    RETURNING id, cart_id, product_id, quantity
 "#;
-const REMOVE_CART_ITEM_QUERY: &str = "DELETE FROM cart_items WHERE id = $1";
+/// Only deletes the item if it belongs to the given user's cart.
+const REMOVE_CART_ITEM_QUERY: &str = r#"
+    DELETE FROM cart_items ci
+    USING carts c
+    WHERE ci.cart_id = c.id AND ci.id = $1 AND c.user_id = $2
+"#;
 const CHECKOUT_ITEMS_QUERY: &str = r#"
     SELECT ci.product_id, ci.quantity, p.price, p.in_stock
     FROM cart_items ci
     JOIN carts c ON ci.cart_id = c.id
     JOIN products p ON ci.product_id = p.id
-    WHERE c.user_id = $1 FOR UPDATE  -- Lock for concurrency
+    WHERE c.user_id = $1
+    FOR UPDATE  -- lock cart lines and products so concurrent checkouts can't oversell
 "#;
 const CREATE_ORDER_QUERY: &str = r#"
     INSERT INTO orders (user_id, total_amount, status)
@@ -76,928 +88,598 @@ const ADD_ORDER_ITEM_QUERY: &str = r#"
 const DEDUCT_STOCK_QUERY: &str = "UPDATE products SET in_stock = in_stock - $1 WHERE id = $2";
 const CLEAR_CART_QUERY: &str =
     "DELETE FROM cart_items WHERE cart_id IN (SELECT id FROM carts WHERE user_id = $1)";
+/// Arbitrary constant used to serialise "is this the first admin?" checks.
+const ADMIN_BOOTSTRAP_LOCK: i64 = 0x6b61_6674_616e;
 
+pub fn create_routes(auth_backend: AuthBackend, cookie_secure: bool) -> Router<AppState> {
+    // NOTE: MemoryStore loses every session when the server restarts and does not work with
+    // more than one server process. Swap in a persistent store before going to production.
+    let session_layer = SessionManagerLayer::new(MemoryStore::default()).with_secure(cookie_secure);
 
-pub fn create_routes(pool: AppState, auth_backend: AuthBackend) -> Router<AppState> {
-    
-    let session_store = MemoryStore::default();
-    let session_layer = SessionManagerLayer::new(session_store.clone())
-        .with_secure(false);
-
-    Router::new()
-        // Products
-        .route("/products", get(get_products).post(add_product))
+    // Anyone may call these.
+    let public = Router::new()
+        .route("/products", get(get_products))
         .route("/products/{id}", get(get_product_by_id))
-        .route("/products/add", post(add_product))
-        // Cart
-        .route("/cart/{user_id}", get(get_cart))
-        .route("/cart/add", post(add_to_cart).route_layer(login_required!(AuthBackend, login_url = "/login")))
-        .route("/cart/remove/{id}", delete(remove_cart_item))
-        // Checkout
-        .route("/checkout/{user_id}", post(checkout).route_layer(login_required!(AuthBackend, login_url = "/login")))
         .route("/register", post(register_user))
         .route("/login", post(login))
-        .route("/logout", post(logout).route_layer(login_required!(AuthBackend, login_url = "/login")))
         .route("/health", get(health_check))
-        .route("/verify-token", post(verify_token).with_state(auth_backend.clone()))
+        .route("/verify-token", post(verify_token))
         .route("/verify-session", get(verify_session))
-        .route("/admin/products/add", post(add_product).route_layer(from_fn(admin_guard)))
+        .route("/admin/check-admins", get(check_admins));
+
+    // Logged-in users only. Without a session these answer 401.
+    let logged_in = Router::new()
+        .route("/cart", get(get_cart))
+        .route("/cart/add", post(add_to_cart))
+        .route("/cart/remove/{id}", delete(remove_cart_item))
+        .route("/checkout", post(checkout))
+        .route("/logout", post(logout))
+        .route_layer(login_required!(AuthBackend));
+
+    // Admins only.
+    let admin = Router::new()
         .route("/admin/products", get(list_products))
+        .route(
+            "/admin/products/add",
+            post(add_product).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES + 64 * 1024)),
+        )
         .route("/admin/products/{id}", delete(delete_product))
-        .route("/admin/check-admins", get(check_admins))
+        .route_layer(from_fn(admin_guard));
+
+    Router::new()
+        .merge(public)
+        .merge(logged_in)
+        .merge(admin)
         .layer(axum_login::AuthManagerLayerBuilder::new(auth_backend, session_layer).build())
 }
 
-fn internal_error<E: std::fmt::Debug>(err: E) -> (StatusCode, Json<ErrorResponse>) {
-    error!("Error: {:?}", err);
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(ErrorResponse { error: format!("Failed to process request: {:?}", err), }),
-    )
+// ---- helpers ----
+
+fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(ErrorResponse { error: message.into() })).into_response()
 }
 
-async fn admin_guard(auth_session: AuthSession<AuthBackend>, req: Request, next: Next) -> impl IntoResponse {
-    if let Some(user) = &auth_session.user {
-        if user.is_admin() {
-            return next.run(req).await;
-        } else {
-            (StatusCode::FORBIDDEN, Json(ErrorResponse { error: "Admin access required".to_string() })).into_response()
-        }
-    } else {
-        (StatusCode::UNAUTHORIZED, Json(ErrorResponse { error: "Authentication required".to_string() })).into_response()
+/// Logs the real error, but only tells the client that something went wrong.
+fn internal_error<E: std::fmt::Debug>(context: &str, err: E) -> Response {
+    error!("{context}: {err:?}");
+    error_response(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong, please try again")
+}
+
+fn validation_error(errors: ValidationErrors) -> Response {
+    let messages: Vec<String> = errors
+        .field_errors()
+        .iter()
+        .map(|(field, errs)| {
+            let msgs: Vec<String> = errs
+                .iter()
+                .map(|e| e.message.as_ref().map(|m| m.to_string()).unwrap_or_else(|| e.code.to_string()))
+                .collect();
+            format!("{}: {}", field, msgs.join(", "))
+        })
+        .collect();
+    error_response(StatusCode::BAD_REQUEST, format!("Validation errors: {}", messages.join("; ")))
+}
+
+fn is_unique_violation(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::Database(db) if db.code().as_deref() == Some("23505"))
+}
+
+fn is_foreign_key_violation(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::Database(db) if db.code().as_deref() == Some("23503"))
+}
+
+async fn admin_guard(auth_session: AuthSession<AuthBackend>, req: Request, next: Next) -> Response {
+    match &auth_session.user {
+        Some(user) if user.is_admin() => next.run(req).await,
+        Some(_) => error_response(StatusCode::FORBIDDEN, "Admin access required"),
+        None => error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
     }
 }
 
-pub async fn list_products(
-    Query(params): Query<PaginationParams>,
-    State(state): State<AppState>
-) -> impl IntoResponse {
-    let _limit = params.limit.unwrap_or(100);
-    let _offset = params.offset.unwrap_or(0);
-    match sqlx::query_as::<_, Product>(GET_PRODUCTS_QUERY)
-        .bind(_limit)
-        .bind(_offset)
-        .fetch_all(&state.db_pool)
-        .await
-    {
-        Ok(products) => (StatusCode::OK, Json(products)).into_response(),
-        Err(e) => internal_error(e).into_response(),
-    }
+/// The logged-in user. Only use behind `login_required!`, which guarantees one exists.
+fn current_user(auth_session: &AuthSession<AuthBackend>) -> &User {
+    auth_session.user.as_ref().expect("route is protected by login_required")
 }
 
-pub async fn check_admins(State(state): State<AppState>) -> impl IntoResponse {
-    let admin_count: i64 = match sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'admin'")
-        .fetch_one(&state.db_pool)
-        .await {
-            Ok(count) => count,
-            Err(e) => {
-                error!("Failed to check admin count: {:?}", e);
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: "Failed to check admin status".to_string(),
-                    }),
-                ).into_response();
-            }
-        };
-        (
-            StatusCode::OK,
-            Json(serde_json::json!({"can_register_admin": admin_count == 0})),
-        ).into_response()
-}
+// ---- general ----
 
-pub fn save_image(file_name: String, data: Bytes) -> Result<String, std::io::Error> {
-    let upload_dir = "./uploads";
-    std::fs::create_dir_all(upload_dir)?;
-    let file_path = format!("{}/{}", upload_dir, file_name);
-    std::fs::write(&file_path, &data)?;
-    Ok(file_path)
-}
-
-pub async fn delete_product(State(state): State<AppState>,Path(id): Path<i32>) -> impl IntoResponse {
-    match sqlx::query(DELETE_PRODUCT)
-        .bind(id)
-        .execute(&state.db_pool)
-        .await
-    {
-        Ok(result) if result.rows_affected() > 0 => StatusCode::NO_CONTENT.into_response(),
-        Ok(_) => (
-            StatusCode::NOT_FOUND,
-            Json(ErrorResponse {
-                error: format!("Product with id {} not found", id),
-            }),
-        ).into_response(),
-        Err(e) => internal_error(e).into_response(),
-    }
-}
-
-// health check
-async fn health_check(State(app_state): State<AppState>) -> StatusCode {
-    match sqlx::query("SELECT 1").fetch_one(&app_state.db_pool).await {
+async fn health_check(State(state): State<AppState>) -> StatusCode {
+    match sqlx::query("SELECT 1").execute(&state.db_pool).await {
         Ok(_) => StatusCode::OK,
         Err(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
-// Register user
+async fn admin_count<'e, E: sqlx::PgExecutor<'e>>(executor: E) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'admin'")
+        .fetch_one(executor)
+        .await
+}
+
+pub async fn check_admins(State(state): State<AppState>) -> Response {
+    match admin_count(&state.db_pool).await {
+        Ok(count) => Json(serde_json::json!({ "can_register_admin": count == 0 })).into_response(),
+        Err(e) => internal_error("Failed to check admin count", e),
+    }
+}
+
+// ---- auth ----
 
 pub async fn register_user(
-    State(pool): State<AppState>,
+    State(state): State<AppState>,
     auth_session: AuthSession<AuthBackend>,
     Json(registration): Json<Registration>,
-) -> impl IntoResponse {
-    debug!("Register attempt for email: {}", registration.email);
+) -> Response {
     if let Err(errors) = registration.validate() {
-        let error_messages: Vec<String> = errors
-            .field_errors()
-            .iter()
-            .map(|(field, errs)| {
-                let msgs: Vec<String> = errs
-                    .iter()
-                    .filter_map(|e| e.message.clone().map(|m|m.to_string()))
-                    .collect();
-                format!("{}: {}", field, msgs.join(", "))
-            })
-            . collect();
-        warn!("Validation errors for registration: {}", error_messages.join("; "));
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: format!("Validation errors: {}", error_messages.join("; ")),
-            }),
-        ).into_response();
+        return validation_error(errors);
     }
-    let user_role = registration.role.unwrap_or("user".to_string());
-    // Check if any admins exist
+    let user_role = registration.role.clone().unwrap_or_else(|| "user".to_string());
+    let caller_is_admin = auth_session.user.as_ref().is_some_and(User::is_admin);
 
-    let admin_count: i64 = match sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'admin'")
-        .fetch_one(&pool.db_pool)
-        .await {
-            Ok(count) => count,
-            Err(e) => {
-                error!("Failed to check admin count: {:?}", e);
-                return internal_error(e).into_response();
-            }
-        };
-
-    // Allow admin registration only if no admins exist
-    if user_role == "admin" && admin_count > 0 && (auth_session.user.is_none() || !auth_session.user.unwrap().is_admin()) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(ErrorResponse {
-                error: "Only admins can register admin accounts".to_string(),
-            }),
-        ).into_response();
-    }
-
-    const PRODUCTION_COST: u32 = 12;
-    let hashed_password = match hash(&registration.password, PRODUCTION_COST){
-        Ok(hash) => hash,
-        Err(e) => {
-            error!("Password hashing failed: {:?}", e);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: "Failed to process registration".to_string(),
-                }),
-            ).into_response();
-        }
+    // bcrypt is slow: hash before opening the transaction.
+    const PASSWORD_COST: u32 = 12;
+    let password = registration.password.clone();
+    let hashed_password = match tokio::task::spawn_blocking(move || hash(password, PASSWORD_COST)).await {
+        Ok(Ok(hash)) => hash,
+        Ok(Err(e)) => return internal_error("Password hashing failed", e),
+        Err(e) => return internal_error("Password hashing task failed", e),
     };
 
-    let mut tx = match pool.db_pool.begin().await {
+    let mut tx = match state.db_pool.begin().await {
         Ok(tx) => tx,
-        Err(e) => {
-            error!("Failed to start transaction: {:?}", e);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: "Failed to process registration".to_string(),
-                }),
-            ).into_response();
-        }
+        Err(e) => return internal_error("Failed to start transaction", e),
     };
-    let user_id = uuid::Uuid::new_v4();
-    match sqlx::query(
-        r#"INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, $3, $4) RETURNING id"#,)
+
+    if user_role == "admin" && !caller_is_admin {
+        // Only the very first account may make itself an admin. Take a lock so two
+        // simultaneous sign-ups can't both see "no admins yet".
+        if let Err(e) = sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(ADMIN_BOOTSTRAP_LOCK)
+            .execute(&mut *tx)
+            .await
+        {
+            return internal_error("Failed to take admin lock", e);
+        }
+        match admin_count(&mut *tx).await {
+            Ok(0) => {}
+            Ok(_) => {
+                return error_response(StatusCode::FORBIDDEN, "Only admins can register admin accounts");
+            }
+            Err(e) => return internal_error("Failed to check admin count", e),
+        }
+    }
+
+    let user_id = Uuid::new_v4();
+    if let Err(e) = sqlx::query("INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, $3, $4)")
         .bind(user_id)
         .bind(&registration.email)
         .bind(hashed_password)
         .bind(&user_role)
         .execute(&mut *tx)
         .await
-        {
-            Ok(_) => (),
-            Err(e) => {
-                error!("Failed to insert user: {}", e);
-                let _ = tx.rollback().await;
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(ErrorResponse {
-                        error: "Failed to register user".to_string(),
-                    }),
-                ).into_response();
-            }
-        };
-    
+    {
+        if is_unique_violation(&e) {
+            return error_response(StatusCode::CONFLICT, "An account with this email already exists");
+        }
+        return internal_error("Failed to insert user", e);
+    }
     if let Err(e) = tx.commit().await {
-        error!("Failed to commit transaction: {}", e);
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: "Failed to register user".to_string(),
-            }),
-        ).into_response();
+        return internal_error("Failed to commit registration", e);
     }
 
-    debug!("User registered: {} with role: {}", registration.email, user_role);
+    info!("User registered with role {}", user_role);
     (
         StatusCode::CREATED,
-        Json(serde_json::json!({"user_id": user_id.to_string(), "role": user_role})),
-    ).into_response()
+        Json(serde_json::json!({ "user_id": user_id.to_string(), "role": user_role })),
+    )
+        .into_response()
 }
 
-/// Logs in a user and returns a JWT token
-pub async fn login(
-    mut auth_session: AuthSession<AuthBackend>,
-    Json(creds): Json<Credentials>,
-) -> impl IntoResponse {
-    debug!("Login attepmt for email: {}", creds.email);
+/// Logs a user in (session cookie) and also returns a JWT.
+pub async fn login(mut auth_session: AuthSession<AuthBackend>, Json(creds): Json<Credentials>) -> Response {
     if let Err(errors) = creds.validate() {
-        let error_messages: Vec<String> = errors
-            .field_errors()
-            .iter()
-            .map(|(field, errs)| {
-                let msgs: Vec<String> = errs
-                    .iter()
-                    .filter_map(|e| e.message.clone().map(|m| m.to_string()))
-                    .collect();
-                format!("{}:{}", field, msgs.join(", "))
-            })
-            .collect();
-        warn!("Validation errors for login: {}", error_messages.join(";"));
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: format!("Validation errors: {}", error_messages.join("; ")),
-            }),
-        ).into_response();
+        return validation_error(errors);
     }
 
     let user = match auth_session.authenticate(creds).await {
         Ok(Some(user)) => user,
-        Ok(None) => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(ErrorResponse {
-                    error: "Invalid email or password".to_string(),
-                }),
-            ).into_response();
-        }
-        Err(e) => {
-            error!("Authentication error: {:?}", e);
-            return internal_error(e).into_response();
-        }
+        Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Invalid email or password"),
+        Err(e) => return internal_error("Authentication error", e),
     };
-
     if let Err(e) = auth_session.login(&user).await {
-        error!("Failed to log in user: {:?}", e);
-        return internal_error(e).into_response();
+        return internal_error("Failed to log in user", e);
     }
     let token = match auth_session.backend.generate_jwt(&user) {
-        Ok(token)=> token,
-        Err(e) => {
-            error!("Failed to generate JWT: {:?}",e);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: format!("Failed to generate JWT: {:?}", e),
-                }),
-            ).into_response();
-        }
+        Ok(token) => token,
+        Err(e) => return internal_error("Failed to generate JWT", e),
     };
+
     debug!("Login successful for user_id: {}", user.id);
     (
         StatusCode::OK,
-        [
-            (header::SET_COOKIE, format!("auth_token={}; HttpOnly; SameSite=Strict", token)),
-        ],
-        Json(serde_json::json!({"token": token, "user_id": user.id.to_string(), "role": user.role})),
-    ).into_response()
+        [(header::SET_COOKIE, format!("auth_token={token}; HttpOnly; SameSite=Strict; Path=/"))],
+        Json(serde_json::json!({ "token": token, "user_id": user.id.to_string(), "role": user.role })),
+    )
+        .into_response()
 }
 
-pub async fn logout(
-    mut auth_session: AuthSession<AuthBackend>,
-) -> impl IntoResponse {
-    debug!("Logout attempt");
+pub async fn logout(mut auth_session: AuthSession<AuthBackend>) -> Response {
     if let Err(e) = auth_session.logout().await {
-        error!("Failed to log out user: {:?}", e);
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: "Failed to log out".to_string(),
-            }),
-        ).into_response();
+        return internal_error("Failed to log out user", e);
     }
-    debug!("Logout successful");
     (
         StatusCode::OK,
-        [(header::SET_COOKIE, "auth_token=; HttpOnly; Secure; SameSite=Strict; Max-Age=0".to_string())],
-        Json(serde_json::json!({"message": "Logged out successfully"})),
-    ).into_response()
+        [(header::SET_COOKIE, "auth_token=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0".to_string())],
+        Json(serde_json::json!({ "message": "Logged out successfully" })),
+    )
+        .into_response()
 }
-// ---- CART HANDLERS ----
 
-pub async fn get_cart(
-    State(pool): State<AppState>,
-    Path(user_id): Path<String>,
-   
-) -> impl IntoResponse {
-    // Validate user_id (e.g., UUID format)
-    if user_id.trim().is_empty() {
-        let error_response = ErrorResponse {
-            error: "Invalid user ID".to_string(),
-        };
-        return (StatusCode::BAD_REQUEST, Json(error_response)).into_response();
-    }
-
-    match sqlx::query_as::<_, CartItem>(GET_CART_QUERY)
-        .bind(&user_id)
-        .fetch_all(&pool.db_pool)
-        .await
-    {
-        Ok(items) => (StatusCode::OK, Json(items)).into_response(),
-        Err(e) => {
-            error!("Failed to fetch cart for user {}: {}", user_id, e);
-            let error_response = ErrorResponse {
-                error: "Failed to fetch cart".to_string(),
-            };
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(error_response)).into_response()
-        }
+async fn verify_session(auth_session: AuthSession<AuthBackend>) -> Response {
+    match auth_session.user {
+        Some(user) => Json(serde_json::json!({ "user_id": user.id.to_string(), "role": user.role }))
+            .into_response(),
+        None => error_response(StatusCode::UNAUTHORIZED, "Not authenticated"),
     }
 }
 
-pub async fn add_to_cart(
-    State(pool): State<AppState>,
-    Json(payload): Json<AddToCart>,
-) -> impl IntoResponse {
-    // Validate input
-    if let Err(errors) = payload.validate() {
-        let error_messages: Vec<String> = errors
-            .field_errors()
-            .iter()
-            .map(|(field, errs)| {
-                let msgs: Vec<String> = errs
-                    .iter()
-                    .filter_map(|e| e.message.clone().map(|m| m.to_string()))
-                    .collect();
-                format!("{}: {}", field, msgs.join(", "))
-            })
-            .collect();
-        let error_response = ErrorResponse {
-            error: format!("Validation errors: {}", error_messages.join("; ")),
-        };
-        return (StatusCode::BAD_REQUEST, Json(error_response)).into_response();
-    }
-
-    // Create or get cart
-    let user_id_uuid = match Uuid::parse_str(&payload.user_id) {
-        Ok(id) => id,
-        Err(_) => {
-            let error_response = ErrorResponse {
-                error: "Invalid user ID format".to_string(),
-            };
-            return (StatusCode::BAD_REQUEST, Json(error_response)).into_response();
-        }
-    };
-    let cart_id = match sqlx::query_scalar::<_, i32>(CREATE_OR_GET_CART_QUERY)
-        .bind(user_id_uuid)
-        .fetch_optional(&pool.db_pool)
-        .await
-    {
-        Ok(Some(id)) => id,
-        Ok(None) => match sqlx::query_scalar::<_, i32>(GET_CART_ID_QUERY)
-            .bind(user_id_uuid)
-            .fetch_one(&pool.db_pool)
-            .await
-        {
-            Ok(id) => id,
-            Err(e) => {
-                error!("Failed to get cart ID for user {}: {}", payload.user_id, e);
-                let error_response = ErrorResponse {
-                    error: "Failed to get cart".to_string(),
-                };
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(error_response)).into_response();
-            }
-        },
-        Err(e) => {
-            error!(
-                "Failed to create or get cart for user {}: {}",
-                payload.user_id, e
-            );
-            let error_response = ErrorResponse {
-                error: "Failed to create or get cart".to_string(),
-            };
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error_response)).into_response();
-        }
-    };
-
-    // Check product existence and stock
-    let available_stock: Option<Decimal> =
-        match sqlx::query_as::<_, (Decimal,)>("SELECT in_stock FROM products WHERE id = $1")
-            .bind(payload.product_id)
-            .fetch_optional(&pool.db_pool)
-            .await
-        {
-            Ok(Some((stock,))) => Some(stock),
-            Ok(None) => {
-                let error_response = ErrorResponse {
-                    error: "Product not found".to_string(),
-                };
-                return (StatusCode::NOT_FOUND, Json(error_response)).into_response();
-            }
-            Err(e) => {
-                error!(
-                    "Failed to check product stock for product {}: {}",
-                    payload.product_id, e
-                );
-                let error_response = ErrorResponse {
-                    error: "Failed to check product stock".to_string(),
-                };
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(error_response)).into_response();
-            }
-        };
-    if available_stock.unwrap_or(Decimal::ZERO) < Decimal::from(payload.quantity) {
-        let error_response = ErrorResponse {
-            error: "Insufficient stock".to_string(),
-        };
-        return (StatusCode::BAD_REQUEST, Json(error_response)).into_response();
-    }
-
-    match sqlx::query_as::<_, CartItem>(ADD_CART_ITEM_QUERY)
-        .bind(cart_id)
-        .bind(payload.product_id)
-        .bind(payload.quantity)
-        .fetch_one(&pool.db_pool)
-        .await
-    {
-        Ok(item) => (StatusCode::OK, Json(item)).into_response(),
-        Err(e) => {
-            error!(
-                "Failed to add item to cart for user {}: {}",
-                payload.user_id, e
-            );
-            let error_response = ErrorResponse {
-                error: "Failed to add item to cart".to_string(),
-            };
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(error_response)).into_response()
-        }
-    }
-}
-
-// Verify JWT token
 #[derive(Deserialize, Debug)]
 pub struct VerifyTokenPayload {
     pub token: String,
 }
-async fn verify_session(auth_session: AuthSession<AuthBackend>) -> impl IntoResponse {
-    match auth_session.user {
-        Some(user) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "user_id": user.id.to_string(),
-                "role": user.role // Add role to response
-            })),
-        ).into_response(),
-        None => (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorResponse {
-                error: "Not authenticated".to_string(),
-            }),
-        ).into_response(),
-    }
-}
 
-pub async fn verify_token(
-    State(auth_backend): State<AuthBackend>,
-    Json(payload): Json<VerifyTokenPayload>,
-) -> impl IntoResponse {
-    match auth_backend.validate_jwt(&payload.token) {
-        Ok(claims) => {
-            debug!("Token verified for user_id: {}", claims.sub);
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({"user_id": claims.sub})),
-            ).into_response()
-        }
+pub async fn verify_token(State(state): State<AppState>, Json(payload): Json<VerifyTokenPayload>) -> Response {
+    match state.auth_backend.validate_jwt(&payload.token) {
+        Ok(claims) => Json(serde_json::json!({ "user_id": claims.user_id() })).into_response(),
         Err(e) => {
-            error!("Token verification failed: {:?}", e);
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(ErrorResponse {
-                    error: "Invalid or expired token".to_string(),
-                }),
-            ).into_response()
+            debug!("Token verification failed: {:?}", e);
+            error_response(StatusCode::UNAUTHORIZED, "Invalid or expired token")
         }
     }
 }
 
-pub async fn remove_cart_item(
-    State(pool): State<AppState>,
-    Path(id): Path<i32>,
-) -> impl IntoResponse {
-    match sqlx::query(REMOVE_CART_ITEM_QUERY)
+// ---- products ----
+
+pub async fn get_products(Query(params): Query<PaginationParams>, State(state): State<AppState>) -> Response {
+    fetch_products(&state, params.limit.unwrap_or(50), params.offset.unwrap_or(0)).await
+}
+
+pub async fn list_products(Query(params): Query<PaginationParams>, State(state): State<AppState>) -> Response {
+    fetch_products(&state, params.limit.unwrap_or(100), params.offset.unwrap_or(0)).await
+}
+
+async fn fetch_products(state: &AppState, limit: i64, offset: i64) -> Response {
+    let query = format!("SELECT {PRODUCT_COLUMNS} FROM products ORDER BY created_at, id LIMIT $1 OFFSET $2");
+    match sqlx::query_as::<_, Product>(&query)
+        .bind(limit.clamp(1, 200))
+        .bind(offset.max(0))
+        .fetch_all(&state.db_pool)
+        .await
+    {
+        Ok(products) => Json(products).into_response(),
+        Err(e) => internal_error("Failed to fetch products", e),
+    }
+}
+
+pub async fn get_product_by_id(State(state): State<AppState>, Path(id): Path<Uuid>) -> Response {
+    let query = format!("SELECT {PRODUCT_COLUMNS} FROM products WHERE id = $1");
+    match sqlx::query_as::<_, Product>(&query)
         .bind(id)
-        .execute(&pool.db_pool)
+        .fetch_optional(&state.db_pool)
         .await
     {
-        Ok(rows) => {
-            if rows.rows_affected() == 0 {
-                let error_response = ErrorResponse {
-                    error: "Cart item not found".to_string(),
-                };
-                (StatusCode::NOT_FOUND, Json(error_response)).into_response()
-            } else {
-                (StatusCode::NO_CONTENT, Json(())).into_response()
-            }
-        }
-        Err(e) => {
-            error!("Failed to remove cart item {}: {}", id, e);
-            let error_response = ErrorResponse {
-                error: "Failed to remove cart item".to_string(),
-            };
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(error_response)).into_response()
-        }
+        Ok(Some(product)) => Json(product).into_response(),
+        Ok(None) => error_response(StatusCode::NOT_FOUND, "Product not found"),
+        Err(e) => internal_error("Failed to fetch product", e),
     }
 }
 
-// -- CHECKOUT ---
-
-pub async fn checkout(
-    State(pool): State<AppState>,
-    Path(user_id): Path<String>,
-    auth_session: AuthSession<AuthBackend>,
-) -> impl IntoResponse {
-    let auth_user: Option<User> = auth_session.user;
-    if auth_user.is_none() || auth_user.unwrap().id.to_string() != user_id
-    {
-        warn!("Unauthorized checkot attempt for user_id: {}", user_id);
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorResponse{
-                error: "Unauthorized access".to_string(),
-            }),
-        ).into_response();
-    }
-
-    //Validate user_id as UUID
-   if let Err(err) = crate::models::validate_user_id(&user_id) {
-    warn!("Invalid user_id format: {}", user_id);
-    return (
-        StatusCode::BAD_REQUEST,
-        Json(ErrorResponse {
-            error: format!("Invalid user ID: {}", err),
-        }),
-    ).into_response();
-   }
-   let user_id_uuid = Uuid::parse_str(&user_id).unwrap();
-
-   // Start Transaction
-    let mut tx = match pool.db_pool.begin().await {
-        Ok(tx) => tx,
-        Err(e) => {
-            error!("Failed to start transaction for user {}: {}", user_id, e);
-            let error_response = ErrorResponse {
-                error: "Failed to start checkout".to_string(),
-            };
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error_response)).into_response();
-        }
-    };
-
-    // Get locked cart items with stock check
-    let items: Vec<(i32, i32, Decimal, Decimal)> = match sqlx::query_as(CHECKOUT_ITEMS_QUERY)
-        .bind(&user_id_uuid)
-        .fetch_all(&mut *tx)
-        .await
-    {
-        Ok(items) => items,
-        Err(e) => {
-            error!(
-                "Failed to fetch cart items for checkout for user {}: {}",
-                user_id, e
-            );
-            let error_response = ErrorResponse {
-                error: "Failed to fetch cart items".to_string(),
-            };
-            let _ = tx.rollback().await;
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error_response)).into_response();
-        }
-    };
-
-    if items.is_empty() {
-        let _ = tx.rollback().await;
-        let error_response = ErrorResponse {
-            error: "Cart is empty".to_string(),
-        };
-        return (StatusCode::BAD_REQUEST, Json(error_response)).into_response();
-    }
-
-    // Validate stock and calculate total with Decimal
-    let mut total = Decimal::ZERO;
-    for (product_id, qty, price, stock) in &items {
-        if *stock < (*qty).into() {
-            warn!(
-                "Insufficient stock for product {} ({} needed, {} available)",
-                product_id, qty, stock
-            );
-            let _ = tx.rollback().await;
-            let error_response = ErrorResponse {
-                error: "Insufficient stock".to_string(),
-            };
-            return (StatusCode::BAD_REQUEST, Json(error_response)).into_response();
-        }
-        total += *price * Decimal::from(*qty as i64);
-        // Deduct Stock
-        if let Err(e) = sqlx::query(DEDUCT_STOCK_QUERY)
-            .bind(*qty)
-            .bind(*product_id)
-            .execute(&mut *tx)
-            .await
-        {
-            error!("Failed to deduct stock product {}: {}", product_id, e);
-            let error_response = ErrorResponse {
-                error: "Stock update failed".to_string(),
-            };
-            let _ = tx.rollback().await;
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error_response)).into_response();
-        }
-    }
-
-    // Create Order
-    let order: Order = match sqlx::query_as(CREATE_ORDER_QUERY)
-        .bind(&user_id_uuid)
-        .bind(total)
-        .fetch_one(&mut *tx)
-        .await
-    {
-        Ok(order) => order,
-        Err(e) => {
-            error!("Failed to create order for {}: {}", user_id, e);
-            let _ = tx.rollback().await;
-            let error_response = ErrorResponse {
-                error: "Order creation failed".to_string(),
-            };
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error_response)).into_response();
-        }
-    };
-
-    // Add Order Items (Snapshot of prices)
-    for (product_id, qty, price, _stock) in &items {
-        if let Err(e) = sqlx::query(ADD_ORDER_ITEM_QUERY)
-            .bind(order.id)
-            .bind(*product_id)
-            .bind(*qty)
-            .bind(*price)
-            .execute(&mut *tx)
-            .await
-        {
-            error!("Failed to add order item for order {}: {}", order.id, e);
-            let _ = tx.rollback().await;
-            let error_response = ErrorResponse {
-                error: "Failed to add order items".to_string(),
-            };
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error_response)).into_response();
-        }
-    }
-
-    // Clear Cart
-    if let Err(e) = sqlx::query(CLEAR_CART_QUERY)
-        .bind(&user_id_uuid)
-        .execute(&mut *tx)
-        .await
-    {
-        error!("Failed to clear cart for user {}: {}", user_id, e);
-        let _ = tx.rollback().await;
-        let error_response = ErrorResponse {
-            error: "Failed to clear cart".to_string(),
-        };
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(error_response)).into_response();
-    }
-    // Commit Transaction
-    if let Err(e) = tx.commit().await {
-        error!("Failed to commit transaction for user {}: {}", user_id, e);
-        let error_response = ErrorResponse {
-            error: "Checkout failed".to_string(),
-        };
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(error_response)).into_response();
-    }
-    info!("Checkout successful for user {}: order id {}", user_id, order.id);
-    (StatusCode::OK, Json(order)).into_response()
-}
-
-// ---- PRODUCT HANDLERS ----
-pub async fn get_products(
-    Query(params): Query<PaginationParams>,
-    State(pool): State<AppState>,
-) -> impl IntoResponse {
-    let limit = params.limit.unwrap_or(50);
-    let offset = params.offset.unwrap_or(0);
-
-    match sqlx::query_as::<_, Product>(GET_PRODUCTS_QUERY)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&pool.db_pool)
-        .await
-    {
-        Ok(products) => (StatusCode::OK, Json(products)).into_response(),
-        Err(e) => {
-            error!("Failed to fetch products: {}", e);
-            let error_response = ErrorResponse {
-                error: "Failed to fetch products".to_string(),
-            };
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(error_response)).into_response()
-        }
-    }
-}
-
-pub async fn get_product_by_id(
-    State(pool): State<AppState>,
-    axum::extract::Path(id): axum::extract::Path<i32>,
-) -> impl IntoResponse {
-    match sqlx::query_as::<_, Product>(GET_PRODUCT_BY_ID_QUERY)
+pub async fn delete_product(State(state): State<AppState>, Path(id): Path<Uuid>) -> Response {
+    match sqlx::query("DELETE FROM products WHERE id = $1")
         .bind(id)
-        .fetch_optional(&pool.db_pool)
+        .execute(&state.db_pool)
         .await
     {
-        Ok(Some(product)) => (StatusCode::OK, Json(product)).into_response(),
-        Ok(None) => {
-            let error_response = ErrorResponse {
-                error: "Product not found".to_string(),
-            };
-            (StatusCode::NOT_FOUND, Json(error_response)).into_response()
-        }
-        Err(e) => {
-            error!("Failed to fetch product by id {}: {}", id, e);
-            let error_response = ErrorResponse {
-                error: "Failed to fetch product, Server Error".to_string(),
-            };
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(error_response)).into_response()
-        }
+        Ok(result) if result.rows_affected() > 0 => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => error_response(StatusCode::NOT_FOUND, "Product not found"),
+        Err(e) if is_foreign_key_violation(&e) => error_response(
+            StatusCode::CONFLICT,
+            "This product appears in past orders, so it can't be deleted. Set its stock to 0 instead.",
+        ),
+        Err(e) => internal_error("Failed to delete product", e),
     }
 }
 
-pub async fn add_product(
-    State(pool): State<AppState>,
-    auth_session: AuthSession<AuthBackend>,
-    mut multipart: Multipart,
-) -> impl IntoResponse {
-    //Admin Access Only
-    let auth_user: Option<User> = auth_session.user;
-    if auth_user.is_none() || !auth_user.unwrap().is_admin() {
-        warn!("Unauthorized add_product attempt");
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorResponse{
-                error: "Admin access required".to_string(),
-            }),
-        ).into_response();
-    }
+/// Returns the lower-cased extension if the file name ends in an allowed image extension.
+fn image_extension(file_name: &str) -> Option<String> {
+    let ext = std::path::Path::new(file_name).extension()?.to_str()?.to_ascii_lowercase();
+    ALLOWED_IMAGE_EXTENSIONS.contains(&ext.as_str()).then_some(ext)
+}
 
-    let mut product = NewProduct { 
-        name: String::new(), 
-        description: None, 
-        price: Decimal::ZERO, 
-        image_url: None, 
-        size: None, 
-        color: None, 
+pub async fn add_product(State(state): State<AppState>, mut multipart: Multipart) -> Response {
+    let mut product = NewProduct {
+        name: String::new(),
+        description: None,
+        price: Decimal::ZERO,
+        image_url: None,
+        size: None,
+        color: None,
         in_stock: None,
     };
-    let mut image_filename = None;
-    while let Some(field) = multipart.next_field().await.unwrap_or(None) {
-        let field_name = field.name().map(|s| s.to_string());
-        match field_name.as_deref() {
-            Some("name") => {
-                product.name = field.text().await.unwrap_or_default();
+    let mut image: Option<(String, axum::body::Bytes)> = None;
+    let non_empty = |s: String| {
+        let s = s.trim().to_string();
+        (!s.is_empty()).then_some(s)
+    };
+
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(e) => {
+                return error_response(StatusCode::BAD_REQUEST, format!("Invalid form data: {}", e.body_text()));
             }
-            Some("description") => {
-                product.description = field.text().await.ok();
+        };
+        let field_name = field.name().unwrap_or_default().to_string();
+        if field_name == "image" {
+            let Some(file_name) = field.file_name().map(str::to_string) else { continue };
+            if file_name.is_empty() {
+                continue;
             }
-            Some("price") => {
-                product.price = field.text().await.unwrap_or_default().parse::<Decimal>().unwrap_or(Decimal::ZERO);
-            }
-            Some("size") => {
-                product.size = field.text().await.ok();
-            }
-            Some("color") => {
-                product.color = field.text().await.ok();
-            }
-            Some("in_stock") => {
-                product.in_stock = field
-                    .text()
-                    .await
-                    .ok()
-                    .and_then(|s| s.parse::<Decimal>().ok());
-            }
-            Some("image") => {
-                if let Some(file_name) = field.file_name().map(|s| s.to_string()) {
-                    let data = field.bytes().await.unwrap_or_default();
-                    let upload_dir = "./uploads";
-                    fs::create_dir_all(upload_dir).unwrap_or(());
-                    let file_path = format!("{}/{}", upload_dir, file_name);
-                    if let Err(e) = std::fs::write(&file_path, data) {
-                        error!("Failed to save uploaded image: {:?}", e);
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(ErrorResponse {
-                                error: "Failed to save image".to_string(),
-                            }),
-                        ).into_response();
-                    }
-                    // Generate a URL (e.g. , served statically from /uploads)
-                    image_filename = Some(&file_name);
-                    product.image_url = Some(format!("/uploads/{}", file_name));
+            let Some(ext) = image_extension(&file_name) else {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("Image must be one of: {}", ALLOWED_IMAGE_EXTENSIONS.join(", ")),
+                );
+            };
+            match field.bytes().await {
+                Ok(data) if data.len() > MAX_UPLOAD_BYTES => {
+                    return error_response(StatusCode::PAYLOAD_TOO_LARGE, "Image is too large (max 10 MB)");
                 }
+                Ok(data) => image = Some((ext, data)),
+                Err(e) => return error_response(StatusCode::BAD_REQUEST, format!("Upload failed: {}", e.body_text())),
             }
+            continue;
+        }
+
+        let text = match field.text().await {
+            Ok(text) => text,
+            Err(e) => return error_response(StatusCode::BAD_REQUEST, format!("Invalid form data: {}", e.body_text())),
+        };
+        match field_name.as_str() {
+            "name" => product.name = text.trim().to_string(),
+            "description" => product.description = non_empty(text),
+            "size" => product.size = non_empty(text),
+            "color" => product.color = non_empty(text),
+            "price" => match text.trim().parse::<Decimal>() {
+                Ok(price) => product.price = price,
+                Err(_) => return error_response(StatusCode::BAD_REQUEST, "Price must be a number"),
+            },
+            "in_stock" => match text.trim().parse::<Decimal>() {
+                Ok(stock) => product.in_stock = Some(stock),
+                Err(_) => return error_response(StatusCode::BAD_REQUEST, "Stock must be a whole number"),
+            },
             _ => {}
         }
     }
-    // Validate input
+
     if let Err(errors) = product.validate() {
-        let error_messages: Vec<String> = errors
-            .field_errors()
-            .iter()
-            .map(|(field, errs)| {
-                let msgs: Vec<String> = errs
-                    .into_iter()
-                    .filter_map(|e| e.message.clone().map(|m| m.to_string()))
-                    .collect();
-                format!("{}: {}", field, msgs.join(", "))
-            })
-            .collect();
-        let error_response = ErrorResponse {
-            error: format!("Validation errors: {}", error_messages.join("; ")),
-        };
-        return (StatusCode::BAD_REQUEST, Json(error_response)).into_response();
+        return validation_error(errors);
     }
 
-   
-    let mut tx = match pool.db_pool.begin().await {
-        Ok(tx) => tx,
-        Err(e) => {
-            error!("Failed to start transaction: {}", e);
-            let error_response = ErrorResponse {
-                error: "Failed to add product".to_string(),
-            };
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error_response)).into_response();
+    // Never use the client's file name on disk: generate our own so uploads can't
+    // overwrite other files (e.g. "../../something").
+    let mut saved_file = None;
+    if let Some((ext, data)) = image {
+        let file_name = format!("{}.{}", Uuid::new_v4(), ext);
+        let path = state.upload_dir.join(&file_name);
+        let write = async {
+            tokio::fs::create_dir_all(&state.upload_dir).await?;
+            tokio::fs::write(&path, &data).await
+        };
+        if let Err(e) = write.await {
+            return internal_error("Failed to save uploaded image", e);
         }
-    };
+        product.image_url = Some(format!("/uploads/{file_name}"));
+        saved_file = Some(path);
+    }
 
-    let product_id = uuid::Uuid::new_v4();
-    match sqlx::query_as::<_, Product>(ADD_PRODUCT_QUERY)
-        .bind(&product_id)
+    let query = format!(
+        "INSERT INTO products (name, description, price, image_url, size, color, in_stock)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING {PRODUCT_COLUMNS}"
+    );
+    match sqlx::query_as::<_, Product>(&query)
         .bind(&product.name)
         .bind(&product.description)
         .bind(product.price)
         .bind(&product.image_url)
         .bind(&product.size)
         .bind(&product.color)
-        .bind(product.in_stock)
+        .bind(product.in_stock.unwrap_or(Decimal::ZERO))
+        .fetch_one(&state.db_pool)
+        .await
+    {
+        Ok(row) => {
+            info!("Product added: {}", row.name);
+            (StatusCode::CREATED, Json(row)).into_response()
+        }
+        Err(e) => {
+            if let Some(path) = saved_file {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+            internal_error("Failed to add product", e)
+        }
+    }
+}
+
+// ---- cart ----
+
+pub async fn get_cart(State(state): State<AppState>, auth_session: AuthSession<AuthBackend>) -> Response {
+    let user = current_user(&auth_session);
+    match sqlx::query_as::<_, CartItemView>(GET_CART_QUERY)
+        .bind(user.id)
+        .fetch_all(&state.db_pool)
+        .await
+    {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => internal_error("Failed to fetch cart", e),
+    }
+}
+
+pub async fn add_to_cart(
+    State(state): State<AppState>,
+    auth_session: AuthSession<AuthBackend>,
+    Json(payload): Json<AddToCart>,
+) -> Response {
+    if let Err(errors) = payload.validate() {
+        return validation_error(errors);
+    }
+    let user = current_user(&auth_session);
+
+    let mut tx = match state.db_pool.begin().await {
+        Ok(tx) => tx,
+        Err(e) => return internal_error("Failed to start transaction", e),
+    };
+
+    let stock: Decimal = match sqlx::query_scalar("SELECT in_stock FROM products WHERE id = $1 FOR SHARE")
+        .bind(payload.product_id)
+        .fetch_optional(&mut *tx)
+        .await
+    {
+        Ok(Some(stock)) => stock,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "Product not found"),
+        Err(e) => return internal_error("Failed to check product stock", e),
+    };
+
+    let cart_id: i32 = match sqlx::query_scalar(CREATE_OR_GET_CART_QUERY)
+        .bind(user.id)
         .fetch_one(&mut *tx)
         .await
     {
-       Ok(row) => {
-            if let Err(e) = tx.commit().await {
-                error!("Failed to commit transaction: {}", e);
-                let error_response = ErrorResponse {
-                    error: "Failed to add product".to_string(),
-                };
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR, 
-                    Json(error_response)).into_response();
-            }
-       (
-        StatusCode::CREATED,
-        Json(serde_json::json!({
-            "name": product.name,
-            "description": product.description,
-            "price": product.price,
-            "image_url": product.image_url,
-            "size": product.size,
-            "color": product.color,
-            "in_stock": product.in_stock,
-            "created_at": row.created_at,
-        })),
-       ).into_response()
-    }
-    Err(e) => {
-        let _ = tx.commit().await;
-        error!("Failed to commit transaction: {}", e);
-        let error_response = ErrorResponse {
-            error: "Failed to add product".to_string(),
-        };
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(error_response)).into_response();
-    }
+        Ok(id) => id,
+        Err(e) => return internal_error("Failed to create or get cart", e),
     };
-    info!("Product added: {}", product.name);
-    (StatusCode::CREATED, Json(product)).into_response()
 
+    // Count what's already in the cart, so repeated adds can't exceed the stock.
+    let already_in_cart: i32 =
+        match sqlx::query_scalar("SELECT quantity FROM cart_items WHERE cart_id = $1 AND product_id = $2")
+            .bind(cart_id)
+            .bind(payload.product_id)
+            .fetch_optional(&mut *tx)
+            .await
+        {
+            Ok(qty) => qty.unwrap_or(0),
+            Err(e) => return internal_error("Failed to read cart", e),
+        };
+    if stock < Decimal::from(already_in_cart + payload.quantity) {
+        return error_response(StatusCode::BAD_REQUEST, "Not enough stock for that quantity");
+    }
+
+    let item = match sqlx::query_as::<_, CartItem>(ADD_CART_ITEM_QUERY)
+        .bind(cart_id)
+        .bind(payload.product_id)
+        .bind(payload.quantity)
+        .fetch_one(&mut *tx)
+        .await
+    {
+        Ok(item) => item,
+        Err(e) => return internal_error("Failed to add item to cart", e),
+    };
+    if let Err(e) = tx.commit().await {
+        return internal_error("Failed to commit cart change", e);
+    }
+    Json(item).into_response()
+}
+
+pub async fn remove_cart_item(
+    State(state): State<AppState>,
+    auth_session: AuthSession<AuthBackend>,
+    Path(id): Path<i32>,
+) -> Response {
+    let user = current_user(&auth_session);
+    match sqlx::query(REMOVE_CART_ITEM_QUERY)
+        .bind(id)
+        .bind(user.id)
+        .execute(&state.db_pool)
+        .await
+    {
+        Ok(result) if result.rows_affected() > 0 => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => error_response(StatusCode::NOT_FOUND, "Cart item not found"),
+        Err(e) => internal_error("Failed to remove cart item", e),
+    }
+}
+
+// ---- checkout ----
+
+pub async fn checkout(State(state): State<AppState>, auth_session: AuthSession<AuthBackend>) -> Response {
+    let user_id = current_user(&auth_session).id;
+
+    // Any early return drops `tx`, which rolls the transaction back.
+    let mut tx = match state.db_pool.begin().await {
+        Ok(tx) => tx,
+        Err(e) => return internal_error("Failed to start checkout", e),
+    };
+
+    let items: Vec<(Uuid, i32, Decimal, Decimal)> = match sqlx::query_as(CHECKOUT_ITEMS_QUERY)
+        .bind(user_id)
+        .fetch_all(&mut *tx)
+        .await
+    {
+        Ok(items) => items,
+        Err(e) => return internal_error("Failed to fetch cart items", e),
+    };
+    if items.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "Cart is empty");
+    }
+
+    let mut total = Decimal::ZERO;
+    for (product_id, qty, price, stock) in &items {
+        if *stock < Decimal::from(*qty) {
+            warn!("Insufficient stock for product {product_id} ({qty} needed, {stock} available)");
+            return error_response(StatusCode::BAD_REQUEST, "Some items in your cart are no longer in stock");
+        }
+        total += *price * Decimal::from(*qty);
+        if let Err(e) = sqlx::query(DEDUCT_STOCK_QUERY)
+            .bind(Decimal::from(*qty))
+            .bind(product_id)
+            .execute(&mut *tx)
+            .await
+        {
+            return internal_error("Failed to deduct stock", e);
+        }
+    }
+
+    let order: Order = match sqlx::query_as(CREATE_ORDER_QUERY)
+        .bind(user_id)
+        .bind(total)
+        .fetch_one(&mut *tx)
+        .await
+    {
+        Ok(order) => order,
+        Err(e) => return internal_error("Failed to create order", e),
+    };
+
+    // Snapshot each line's price at the time of purchase.
+    for (product_id, qty, price, _stock) in &items {
+        if let Err(e) = sqlx::query(ADD_ORDER_ITEM_QUERY)
+            .bind(order.id)
+            .bind(product_id)
+            .bind(qty)
+            .bind(price)
+            .execute(&mut *tx)
+            .await
+        {
+            return internal_error("Failed to add order item", e);
+        }
+    }
+
+    if let Err(e) = sqlx::query(CLEAR_CART_QUERY).bind(user_id).execute(&mut *tx).await {
+        return internal_error("Failed to clear cart", e);
+    }
+    if let Err(e) = tx.commit().await {
+        return internal_error("Failed to commit checkout", e);
+    }
+    info!("Checkout successful for user {}: order id {}", user_id, order.id);
+    Json(order).into_response()
 }

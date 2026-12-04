@@ -68,11 +68,10 @@ impl AuthnBackend for AuthBackend {
             &self,
             creds: Self::Credentials,
         ) -> Result<Option<Self::User>, Self::Error>{
-        let user: Option<User> = sqlx::query_as!(
-            User,
-            r#"SELECT id, email, password_hash, role FROM users WHERE email = $1"#,
-            creds.email
+        let user: Option<User> = sqlx::query_as::<_, User>(
+            "SELECT id, email, password_hash, role FROM users WHERE email = $1",
         )
+        .bind(&creds.email)
         .fetch_optional(&self.db_pool)
         .await?;
         
@@ -88,11 +87,8 @@ impl AuthnBackend for AuthBackend {
             &self,
             user_id: &<Self::User as AuthUser>::Id,
         ) -> Result<Option<Self::User>, Self::Error> {
-        sqlx::query_as!(
-            User,
-            r#"SELECT id, email, password_hash, role FROM users WHERE id = $1"#,
-            *user_id
-        )
+        sqlx::query_as::<_, User>("SELECT id, email, password_hash, role FROM users WHERE id = $1")
+        .bind(user_id)
         .fetch_optional(&self.db_pool)
         .await
     }
