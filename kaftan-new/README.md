@@ -16,7 +16,7 @@ You need Docker (for the database), Rust, and Node.js 20+.
 
    ```bash
    cd backend
-   cp .env.example .env    # then set JWT_SECRET: openssl rand -base64 64 | tr -d '\n'
+   cp .env.example .env
    cargo run
    ```
 

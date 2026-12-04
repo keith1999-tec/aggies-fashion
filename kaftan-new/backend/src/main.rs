@@ -19,14 +19,12 @@ mod tests;
 #[derive(Clone)]
 pub struct AppState {
     pub db_pool: PgPool,
-    pub auth_backend: AuthBackend,
     pub upload_dir: PathBuf,
 }
 
 /// Runtime settings, read from the environment (see `.env.example`).
 #[derive(Clone)]
 pub struct Config {
-    pub jwt_secret: String,
     pub frontend_origin: String,
     pub upload_dir: PathBuf,
     /// Mark the session cookie `Secure` (set to true when served over HTTPS).
@@ -36,7 +34,6 @@ pub struct Config {
 impl Config {
     fn from_env() -> Self {
         Self {
-            jwt_secret: std::env::var("JWT_SECRET").expect("JWT_SECRET must be set"),
             frontend_origin: std::env::var("FRONTEND_ORIGIN")
                 .unwrap_or_else(|_| "http://localhost:5173".to_string()),
             upload_dir: std::env::var("UPLOAD_DIR")
@@ -71,10 +68,9 @@ pub fn build_app(pool: PgPool, config: &Config) -> Router {
         ])
         .allow_credentials(true);
 
-    let auth_backend = AuthBackend::new(pool.clone(), config.jwt_secret.clone());
+    let auth_backend = AuthBackend::new(pool.clone());
     let state = AppState {
         db_pool: pool.clone(),
-        auth_backend: auth_backend.clone(),
         upload_dir: config.upload_dir.clone(),
     };
 

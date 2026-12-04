@@ -31,7 +31,6 @@ impl TestApp {
     fn new(pool: PgPool) -> Self {
         let upload_dir = std::env::temp_dir().join(format!("kaftan-test-uploads-{}", uuid::Uuid::new_v4()));
         let config = Config {
-            jwt_secret: "test-secret".to_string(),
             frontend_origin: "http://localhost:5173".to_string(),
             upload_dir: upload_dir.clone(),
             cookie_secure: false,
@@ -388,4 +387,25 @@ async fn session_cookie_lasts_beyond_the_browser_session(pool: PgPool) {
         .expect("session cookie");
     assert!(session_cookie.contains("Max-Age=604800"), "{session_cookie}"); // 7 days
     assert!(session_cookie.contains("HttpOnly"), "{session_cookie}");
+}
+
+#[sqlx::test]
+async fn login_uses_only_the_session_cookie(pool: PgPool) {
+    let app = TestApp::new(pool);
+    app.register("shopper@example.com", "user").await;
+    let req = Request::post("/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "email": "shopper@example.com", "password": "password123" }).to_string()))
+        .unwrap();
+    let (reply, cookies) = app.send(req).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(reply.body.get("token").is_none(), "no JWT in the response: {}", reply.body);
+    assert_eq!(reply.body["role"], "user");
+    assert_eq!(cookies.len(), 1, "only the session cookie: {cookies:?}");
+    assert!(cookies[0].starts_with("id="), "{cookies:?}");
+
+    let gone = app
+        .request(Method::POST, "/verify-token", None, Some(json!({ "token": "anything" })))
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
 }

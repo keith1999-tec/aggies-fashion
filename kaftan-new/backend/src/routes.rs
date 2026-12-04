@@ -1,7 +1,7 @@
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
-    http::{StatusCode, header},
+    http::StatusCode,
     middleware::{Next, from_fn},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -109,7 +109,6 @@ pub fn create_routes(pool: PgPool, auth_backend: AuthBackend, cookie_secure: boo
         .route("/register", post(register_user))
         .route("/login", post(login))
         .route("/health", get(health_check))
-        .route("/verify-token", post(verify_token))
         .route("/verify-session", get(verify_session))
         .route("/admin/check-admins", get(check_admins));
 
@@ -281,7 +280,7 @@ pub async fn register_user(
         .into_response()
 }
 
-/// Logs a user in (session cookie) and also returns a JWT.
+/// Logs a user in. The login lives in the session cookie set by the session layer.
 pub async fn login(mut auth_session: AuthSession<AuthBackend>, Json(creds): Json<Credentials>) -> Response {
     if let Err(errors) = creds.validate() {
         return validation_error(errors);
@@ -295,30 +294,15 @@ pub async fn login(mut auth_session: AuthSession<AuthBackend>, Json(creds): Json
     if let Err(e) = auth_session.login(&user).await {
         return internal_error("Failed to log in user", e);
     }
-    let token = match auth_session.backend.generate_jwt(&user) {
-        Ok(token) => token,
-        Err(e) => return internal_error("Failed to generate JWT", e),
-    };
-
     debug!("Login successful for user_id: {}", user.id);
-    (
-        StatusCode::OK,
-        [(header::SET_COOKIE, format!("auth_token={token}; HttpOnly; SameSite=Strict; Path=/"))],
-        Json(serde_json::json!({ "token": token, "user_id": user.id.to_string(), "role": user.role })),
-    )
-        .into_response()
+    Json(serde_json::json!({ "user_id": user.id.to_string(), "role": user.role })).into_response()
 }
 
 pub async fn logout(mut auth_session: AuthSession<AuthBackend>) -> Response {
     if let Err(e) = auth_session.logout().await {
         return internal_error("Failed to log out user", e);
     }
-    (
-        StatusCode::OK,
-        [(header::SET_COOKIE, "auth_token=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0".to_string())],
-        Json(serde_json::json!({ "message": "Logged out successfully" })),
-    )
-        .into_response()
+    Json(serde_json::json!({ "message": "Logged out successfully" })).into_response()
 }
 
 async fn verify_session(auth_session: AuthSession<AuthBackend>) -> Response {
@@ -326,21 +310,6 @@ async fn verify_session(auth_session: AuthSession<AuthBackend>) -> Response {
         Some(user) => Json(serde_json::json!({ "user_id": user.id.to_string(), "role": user.role }))
             .into_response(),
         None => error_response(StatusCode::UNAUTHORIZED, "Not authenticated"),
-    }
-}
-
-#[derive(Deserialize, Debug)]
-pub struct VerifyTokenPayload {
-    pub token: String,
-}
-
-pub async fn verify_token(State(state): State<AppState>, Json(payload): Json<VerifyTokenPayload>) -> Response {
-    match state.auth_backend.validate_jwt(&payload.token) {
-        Ok(claims) => Json(serde_json::json!({ "user_id": claims.user_id() })).into_response(),
-        Err(e) => {
-            debug!("Token verification failed: {:?}", e);
-            error_response(StatusCode::UNAUTHORIZED, "Invalid or expired token")
-        }
     }
 }
 
