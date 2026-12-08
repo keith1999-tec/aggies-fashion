@@ -350,13 +350,21 @@ pub async fn get_product_by_id(State(state): State<AppState>, Path(id): Path<Uui
 }
 
 pub async fn delete_product(State(state): State<AppState>, Path(id): Path<Uuid>) -> Response {
-    match sqlx::query("DELETE FROM products WHERE id = $1")
+    match sqlx::query_scalar::<_, Option<String>>("DELETE FROM products WHERE id = $1 RETURNING image_url")
         .bind(id)
-        .execute(&state.db_pool)
+        .fetch_optional(&state.db_pool)
         .await
     {
-        Ok(result) if result.rows_affected() > 0 => StatusCode::NO_CONTENT.into_response(),
-        Ok(_) => error_response(StatusCode::NOT_FOUND, "Product not found"),
+        Ok(Some(image_url)) => {
+            // The product is gone either way; a leftover image file is only wasted space.
+            if let Some(url) = image_url {
+                if let Err(e) = state.images.delete_by_url(&url).await {
+                    warn!("Product {id} deleted but its image was not: {e}");
+                }
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(None) => error_response(StatusCode::NOT_FOUND, "Product not found"),
         Err(e) if is_foreign_key_violation(&e) => error_response(
             StatusCode::CONFLICT,
             "This product appears in past orders, so it can't be deleted. Set its stock to 0 instead.",
@@ -442,21 +450,13 @@ pub async fn add_product(State(state): State<AppState>, mut multipart: Multipart
         return validation_error(errors);
     }
 
-    // Never use the client's file name on disk: generate our own so uploads can't
-    // overwrite other files (e.g. "../../something").
-    let mut saved_file = None;
+    // The client's file name is never used: the store picks a random name, so uploads
+    // can't overwrite other files (e.g. "../../something").
     if let Some((ext, data)) = image {
-        let file_name = format!("{}.{}", Uuid::new_v4(), ext);
-        let path = state.upload_dir.join(&file_name);
-        let write = async {
-            tokio::fs::create_dir_all(&state.upload_dir).await?;
-            tokio::fs::write(&path, &data).await
-        };
-        if let Err(e) = write.await {
-            return internal_error("Failed to save uploaded image", e);
+        match state.images.save(&ext, data).await {
+            Ok(url) => product.image_url = Some(url),
+            Err(e) => return internal_error("Failed to save uploaded image", e),
         }
-        product.image_url = Some(format!("/uploads/{file_name}"));
-        saved_file = Some(path);
     }
 
     let query = format!(
@@ -480,8 +480,8 @@ pub async fn add_product(State(state): State<AppState>, mut multipart: Multipart
             (StatusCode::CREATED, Json(row)).into_response()
         }
         Err(e) => {
-            if let Some(path) = saved_file {
-                let _ = tokio::fs::remove_file(path).await;
+            if let Some(url) = &product.image_url {
+                let _ = state.images.delete_by_url(url).await;
             }
             internal_error("Failed to add product", e)
         }

@@ -10,6 +10,7 @@ axum-login = "0.18.0"
 bcrypt = "0.17.1"
 chrono = {version = "0.4.42", features = ["serde"]}
 dotenvy = "0.15.7"
+object_store = { version = "0.14", features = ["aws"] }
 rust_decimal = "1.37.2"
 serde = {version = "1.0.219", features = ["derive"]}
 serde_json = "1.0.143"
