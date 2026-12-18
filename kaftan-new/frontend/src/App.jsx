@@ -9,13 +9,14 @@ import Footer from "./components/Footer";
 import Login from "./Pages/Login";
 import Registration from "./Pages/registration";
 import AdminPage from "./Pages/AdminPage";
+import { Loading } from "./components/ui";
 
 /** Renders children only for logged-in users (and admins, if adminOnly). */
 function Protected({ adminOnly = false, children }) {
     const { userId, role, loading } = useAuth();
     const location = useLocation();
     if (loading) {
-        return <p className="p-8 text-center text-gray-600">Loading...</p>;
+        return <Loading />;
     }
     if (!userId) {
         return <Navigate to="/login" replace state={{ from: location.pathname }} />;

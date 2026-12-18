@@ -1,5 +1,10 @@
 @import "tailwindcss";
 
+/* The shop's colours, shared by every page: use them as bg-cream, text-cream, etc. */
+@theme {
+  --color-cream: #faf6ef;
+}
+
 /* The Vite starter styles that used to live here (dark background, centred flex body,
    global button colours) fought with the Tailwind classes, so only a light base remains. */
 :root {

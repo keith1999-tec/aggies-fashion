@@ -3,6 +3,7 @@ import { Link, useNavigate } from "react-router-dom";
 import { useAuth } from "../contexts/auth";
 import { apiFetch, formatPrice } from "../api";
 import ProductImage from "../components/ProductImage";
+import { Alert, Button, Loading, PageHeader, TextLink } from "../components/ui";
 
 export default function Catalog() {
     const [products, setProducts] = useState([]);
@@ -38,56 +39,71 @@ export default function Catalog() {
     };
 
     return (
-        <div className="p-6 max-w-screen-xl mx-auto">
-            <h2 className="text-3xl font-bold mb-6 text-center">Our Kaftans</h2>
-            {message && (
-                <p className={`text-center mb-4 ${message.type === "error" ? "text-red-600" : "text-green-700"}`}>
-                    {message.text}{" "}
-                    {message.type === "success" && <Link to="/cart" className="underline">View cart</Link>}
-                </p>
-            )}
-            {loading ? (
-                <p className="text-center">Loading products...</p>
-            ) : error ? (
-                <p className="text-center text-red-600">Error: {error}</p>
-            ) : products.length === 0 ? (
-                <p className="text-center">No products available.</p>
-            ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-6">
-                    {products.map((product) => {
-                        const soldOut = Number(product.in_stock) <= 0;
-                        return (
-                            <div key={product.id} className="bg-white shadow-lg rounded-xl p-4 flex flex-col items-center">
-                                <ProductImage product={product} className="h-64 w-full rounded-lg mb-4" />
-                                <h3 className="text-lg text-gray-800 font-semibold">{product.name}</h3>
-                                <p className="text-gray-600 text-sm mb-2 text-center">
-                                    {product.description || "No description available."}
-                                </p>
-                                {(product.size || product.color) && (
-                                    <p className="text-gray-500 text-sm mb-2">
-                                        {[product.size, product.color].filter(Boolean).join(" · ")}
+        <div>
+            <PageHeader eyebrow="The collection" title="Our Kaftans">
+                Flowing silhouettes for every occasion, from slow mornings at home to evenings out.
+            </PageHeader>
+            <section className="max-w-screen-xl mx-auto px-6 py-12 sm:py-16">
+                {message && (
+                    <Alert tone={message.type} className="mb-8 text-center">
+                        {message.text}{" "}
+                        {message.type === "success" && <Link to="/cart" className="font-medium underline">View cart</Link>}
+                    </Alert>
+                )}
+                {loading ? (
+                    <Loading>Loading products...</Loading>
+                ) : error ? (
+                    <Alert className="text-center">Error: {error}</Alert>
+                ) : products.length === 0 ? (
+                    <p className="py-16 text-center text-gray-600">No products available yet. Check back soon.</p>
+                ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-8 gap-y-12">
+                        {products.map((product) => {
+                            const soldOut = Number(product.in_stock) <= 0;
+                            const details = [product.size, product.color].filter(Boolean).join(" · ");
+                            return (
+                                <article key={product.id} className="group flex flex-col">
+                                    <div className="relative overflow-hidden rounded-xl bg-gray-100">
+                                        <ProductImage
+                                            product={product}
+                                            className="aspect-[4/5] w-full transition-transform duration-300 group-hover:scale-105"
+                                        />
+                                        {soldOut && (
+                                            <span className="absolute left-3 top-3 rounded-full bg-white/90 px-3 py-1 text-xs font-medium uppercase tracking-wider text-gray-900">
+                                                Sold out
+                                            </span>
+                                        )}
+                                    </div>
+                                    <div className="mt-4 flex items-baseline justify-between gap-4">
+                                        <h2 className="font-serif text-xl text-gray-900">{product.name}</h2>
+                                        <p className="shrink-0 font-medium text-gray-900">{formatPrice(product.price)}</p>
+                                    </div>
+                                    {details && <p className="mt-1 text-sm text-amber-800">{details}</p>}
+                                    <p className="mt-2 text-sm text-gray-600">
+                                        {product.description || "No description available."}
                                     </p>
-                                )}
-                                <p className="text-xl text-gray-600 font-bold mb-4">{formatPrice(product.price)}</p>
-                                <button
-                                    type="button"
-                                    onClick={() => addToCart(product)}
-                                    disabled={soldOut || cartLoading[product.id]}
-                                    className="mt-auto px-4 py-2 bg-black text-white rounded-lg hover:bg-gray-800 disabled:opacity-50 disabled:cursor-not-allowed"
-                                >
-                                    {soldOut ? "Sold out" : cartLoading[product.id] ? "Adding..." : "Add to Cart"}
-                                </button>
-                            </div>
-                        );
-                    })}
-                </div>
-            )}
-            {!authLoading && !userId && (
-                <p className="text-center mt-6">
-                    <Link to="/login" className="text-blue-600 hover:underline">Log in</Link> or{" "}
-                    <Link to="/register" className="text-blue-600 hover:underline">register</Link> to add items to your cart.
-                </p>
-            )}
+                                    <div className="mt-auto pt-5">
+                                        <Button
+                                            size="sm"
+                                            onClick={() => addToCart(product)}
+                                            disabled={soldOut || cartLoading[product.id]}
+                                            className="w-full"
+                                        >
+                                            {soldOut ? "Sold out" : cartLoading[product.id] ? "Adding..." : "Add to Cart"}
+                                        </Button>
+                                    </div>
+                                </article>
+                            );
+                        })}
+                    </div>
+                )}
+                {!authLoading && !userId && (
+                    <p className="mt-16 text-center text-gray-600">
+                        <TextLink to="/login">Log in</TextLink> or <TextLink to="/register">register</TextLink> to add
+                        items to your cart.
+                    </p>
+                )}
+            </section>
         </div>
     );
 }
