@@ -30,7 +30,9 @@ export default function App() {
     return (
         <div className="min-h-screen flex flex-col w-full">
             <Navbar />
-            <main className="flex-grow w-full">
+            {/* Flex column so a page (the home page) can stretch to fill the space above the footer;
+                *:w-full keeps every other page sized as before. */}
+            <main className="flex-grow w-full flex flex-col *:w-full">
                 <Routes>
                     <Route path="/" element={<Home />} />
                     <Route path="/catalog" element={<Catalog />} />
