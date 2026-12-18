@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { useAuth } from "../contexts/auth";
 import { apiFetch, formatPrice } from "../api";
 import ProductImage from "../components/ProductImage";
+import { Button, Eyebrow, TextLink } from "../components/ui";
 
 const NEW_ARRIVALS = 3;
 
@@ -30,12 +31,10 @@ export default function Home() {
     return (
         <div className="flex-grow flex flex-col">
             {/* Hero: grows to fill the space between the navbar and whatever follows. */}
-            <section className="flex-grow flex items-center bg-[#faf6ef]">
+            <section className="flex-grow flex items-center bg-cream">
                 <div className="max-w-screen-xl mx-auto w-full px-6 py-16 grid gap-12 md:grid-cols-2 items-center">
                     <div className="text-center md:text-left">
-                        <p className="uppercase tracking-[0.2em] sm:tracking-[0.3em] text-xs sm:text-sm font-medium text-amber-800 mb-4">
-                            Welcome to Kaftan Elegance
-                        </p>
+                        <Eyebrow className="mb-4">Welcome to Kaftan Elegance</Eyebrow>
                         <h1 className="font-serif text-4xl sm:text-5xl lg:text-6xl text-gray-900 leading-tight mb-6">
                             Timeless kaftans, crafted with style and tradition
                         </h1>
@@ -43,17 +42,11 @@ export default function Home() {
                             Flowing silhouettes for every occasion, from slow mornings at home to evenings out.
                         </p>
                         <div className="flex flex-wrap gap-4 justify-center md:justify-start">
-                            <Link to="/catalog" className="px-8 py-3 bg-black text-white rounded-full hover:bg-gray-800">
-                                Shop the collection
-                            </Link>
+                            <Button to="/catalog">Shop the collection</Button>
                             {userId ? (
-                                <Link to="/cart" className="px-8 py-3 rounded-full border border-gray-900 text-gray-900 hover:bg-white">
-                                    View your cart
-                                </Link>
+                                <Button to="/cart" variant="secondary">View your cart</Button>
                             ) : (
-                                <Link to="/register" className="px-8 py-3 rounded-full border border-gray-900 text-gray-900 hover:bg-white">
-                                    Create an account
-                                </Link>
+                                <Button to="/register" variant="secondary">Create an account</Button>
                             )}
                         </div>
                     </div>
@@ -82,9 +75,7 @@ export default function Home() {
                     <div className="max-w-screen-xl mx-auto w-full px-6 py-16">
                         <div className="flex items-baseline justify-between mb-8">
                             <h2 className="font-serif text-3xl text-gray-900">New arrivals</h2>
-                            <Link to="/catalog" className="text-amber-800 hover:underline">
-                                View all →
-                            </Link>
+                            <TextLink to="/catalog">View all →</TextLink>
                         </div>
                         <div className="grid grid-cols-2 gap-4 sm:gap-8 lg:grid-cols-3">
                             {arrivals.map((product, i) => (

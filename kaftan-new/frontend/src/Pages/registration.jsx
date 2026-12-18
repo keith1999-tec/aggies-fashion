@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import { useAuth } from "../contexts/auth";
 import { apiFetch } from "../api";
+import { Alert, Button, Field, FormPage, Input, Select, TextLink } from "../components/ui";
 
 const MIN_PASSWORD_LENGTH = 8;
 
@@ -51,66 +52,49 @@ export default function Registration() {
     };
 
     return (
-        <div className="p-6 max-w-md mx-auto">
-            <h2 className="text-2xl font-bold mb-4">{adminCreatingAccount ? "Create an account" : "Register"}</h2>
+        <FormPage
+            eyebrow={adminCreatingAccount ? "Admin" : "Join us"}
+            title={adminCreatingAccount ? "Create an account" : "Register"}
+            footer={!userId && <>Already have an account? <TextLink to="/login">Log in</TextLink></>}
+        >
             {userId && !adminCreatingAccount && (
-                <p className="text-gray-600 mb-4">You're already logged in.</p>
+                <Alert tone="info" className="mb-6">You're already logged in.</Alert>
             )}
-            {error && <p className="text-red-600 mb-4">{error}</p>}
-            <form onSubmit={handleSubmit}>
-                <div className="mb-4">
-                    <label htmlFor="reg-email" className="block text-gray-700">Email</label>
-                    <input
+            {error && <Alert className="mb-6">{error}</Alert>}
+            <form onSubmit={handleSubmit} className="space-y-5">
+                <Field id="reg-email" label="Email">
+                    <Input
                         id="reg-email"
                         type="email"
                         autoComplete="email"
                         value={email}
                         onChange={(e) => setEmail(e.target.value)}
-                        className="w-full p-2 border rounded"
                         required
                     />
-                </div>
-                <div className="mb-4">
-                    <label htmlFor="reg-password" className="block text-gray-700">Password</label>
-                    <input
+                </Field>
+                <Field id="reg-password" label="Password" hint={`At least ${MIN_PASSWORD_LENGTH} characters.`}>
+                    <Input
                         id="reg-password"
                         type="password"
                         autoComplete="new-password"
                         minLength={MIN_PASSWORD_LENGTH}
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
-                        className="w-full p-2 border rounded"
                         required
                     />
-                    <p className="text-sm text-gray-500 mt-1">At least {MIN_PASSWORD_LENGTH} characters.</p>
-                </div>
+                </Field>
                 {showRolePicker && (
-                    <div className="mb-4">
-                        <label htmlFor="reg-role" className="block text-gray-700">Role</label>
-                        <select
-                            id="reg-role"
-                            value={role}
-                            onChange={(e) => setRole(e.target.value)}
-                            className="w-full p-2 border rounded"
-                        >
+                    <Field id="reg-role" label="Role">
+                        <Select id="reg-role" value={role} onChange={(e) => setRole(e.target.value)}>
                             <option value="user">User</option>
                             <option value="admin">Admin</option>
-                        </select>
-                    </div>
+                        </Select>
+                    </Field>
                 )}
-                <button
-                    type="submit"
-                    disabled={loading}
-                    className="w-full p-2 bg-black text-white rounded hover:bg-gray-800 disabled:opacity-50"
-                >
+                <Button type="submit" disabled={loading} className="w-full">
                     {loading ? "Registering..." : "Register"}
-                </button>
+                </Button>
             </form>
-            {!userId && (
-                <p className="mt-4 text-center text-gray-600">
-                    Already have an account? <Link to="/login" className="text-blue-600 hover:underline">Log in</Link>
-                </p>
-            )}
-        </div>
+        </FormPage>
     );
 }

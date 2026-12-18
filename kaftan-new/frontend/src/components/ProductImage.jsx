@@ -7,7 +7,7 @@ export default function ProductImage({ product, className = "" }) {
     const src = imageUrl(product.image_url);
     if (!src || failed) {
         return (
-            <div className={`flex items-center justify-center bg-gray-100 text-gray-400 ${className}`}>
+            <div className={`flex items-center justify-center bg-gray-100 text-sm text-gray-400 ${className}`}>
                 No image
             </div>
         );
